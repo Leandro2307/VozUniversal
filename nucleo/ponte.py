@@ -258,16 +258,29 @@ class ClientePonte:
         self.enviar = None
 
     def iniciar(self, porta, token):
-        self.url = f"ws://127.0.0.1:{porta}/nucleo?t={token}&pid={os.getpid()}"
+        self._endereco(porta, token)
         threading.Thread(target=self._thread, daemon=True, name="ponte").start()
 
+    def _endereco(self, porta, token):
+        self.url = f"ws://127.0.0.1:{porta}/nucleo?t={token}&pid={os.getpid()}"
+
     def _thread(self):
+        from .util import log
         asyncio.set_event_loop(self.laco)
-        try:
-            self.laco.run_until_complete(self._rodar())
-        except Exception as e:
-            from .util import log
-            log("Ponte da Sala 3D caiu:", repr(e), tipo="aviso")
+        while True:
+            try:
+                self.laco.run_until_complete(self._rodar())
+            except Exception as e:
+                log("Ponte da Sala 3D caiu:", repr(e), tipo="aviso")
+                self._pagina(False)
+            # a ponte fechou com este aberto: sem ela a Sala nao acha mais o programa (e outro nao abre, por
+            # causa da instancia unica). Abre a ponte de novo e liga nela.
+            v = None
+            while v is None:
+                time.sleep(1.5)
+                v = garantir_ponte()
+            self._endereco(*v)
+            log("Ponte da Sala 3D reaberta.", tipo="aviso")
 
     async def _rodar(self):
         import aiohttp
