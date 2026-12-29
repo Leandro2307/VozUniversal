@@ -13,8 +13,6 @@ __pycache__/
 # pesados: o instalador baixa sozinho
 recursos/piper_vozes/
 banco_vozes/*/latentes.pt
-banco_vozes/*/timbre.json
-banco_vozes/*/estilo_vivo.pt
 banco_vozes/_originais/
 banco_vozes/_antigas/
 

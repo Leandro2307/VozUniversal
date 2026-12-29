@@ -18,7 +18,7 @@ BASE = os.path.dirname(AQUI)
 FORA = [
     ".git/*", "*/__pycache__/*", "__pycache__/*", "*.pyc", "config.json", "log.txt", "perfis/*",
     "diagnostico/*", "testes/resultados/*", "recursos/janela/*", "recursos/piper_vozes/*", "recursos/kokoro/*", "recursos/tradutor/*",
-    "banco_vozes/_originais/*", "banco_vozes/_antigas/*", "banco_vozes/*/latentes.pt", "banco_vozes/*/timbre.json", "banco_vozes/*/estilo_vivo.pt",
+    "banco_vozes/_originais/*", "banco_vozes/_antigas/*", "banco_vozes/*/latentes.pt",
     "dist/*", "build/*", "instalador/build/*", "instalador/dist/*", "instalador/programa.zip",
     "*.spec", "Iniciar Voz Universal.bat",
 ]
