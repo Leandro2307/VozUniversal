@@ -4,6 +4,7 @@ import collections
 import difflib
 import os
 import re
+import threading
 import time
 
 import numpy as np
@@ -13,7 +14,7 @@ import win32process
 import winocr
 from PIL import Image
 
-from .util import FIM, RECURSOS, log, normalizar, semelhanca
+from .util import FIM, RECURSOS, log, marcar_espanhol, normalizar, semelhanca
 
 
 # ----------------------------------------------------------------- janela do jogo (qualquer jogo)
@@ -407,6 +408,28 @@ def _com_acento(img, texto, palavras):
     return " ".join(toks) if mudou else texto
 
 
+_lidas = threading.local()        # caixas das palavras da ultima leitura desta thread (tem_buraco)
+
+
+def tem_buraco(bloco, palavras=None):
+    """O OCR comeu palavras do MEIO da linha: "Nem vale a      outros lugares." (sumiu "pena ir em", fundo
+    claro atras, GTA 6 26/12). Espaco normal entre palavras: ate 0,8 da altura da letra; com buraco: 7 a 13."""
+    pal = getattr(_lidas, "palavras", []) if palavras is None else palavras
+    if not bloco or not pal:
+        return False
+    x0, x1 = min(l[1] for l in bloco), max(l[3] for l in bloco)
+    for l in bloco:
+        meio, alt = (l[2] + l[4]) / 2, max(1, l[4] - l[2])
+        linha = sorted((px0, px1) for px0, py0, px1, py1 in pal
+                       if abs((py0 + py1) / 2 - meio) < 0.5 * alt and px0 >= x0 - 2 and px1 <= x1 + 2)
+        fim = None
+        for a, b in linha:
+            if fim is not None and a - fim > 3.0 * alt:
+                return True
+            fim = b if fim is None else max(fim, b)
+    return False
+
+
 def ocr_linhas(img, lingua="pt-BR"):
     """-> [(texto, x0, y0, x1, y1)] em pixels da imagem."""
     esc = 1
@@ -418,10 +441,13 @@ def ocr_linhas(img, lingua="pt-BR"):
     except Exception:
         return []
     linhas = []
+    _lidas.palavras = []
     for l in (r.get("lines", []) if isinstance(r, dict) else []):
         ws = l.get("words") or []
         if not ws:
             continue
+        for q in (w["bounding_rect"] for w in ws):
+            _lidas.palavras.append((q["x"] / esc, q["y"] / esc, (q["x"] + q["width"]) / esc, (q["y"] + q["height"]) / esc))
         x0 = min(w["bounding_rect"]["x"] for w in ws)
         y0 = min(w["bounding_rect"]["y"] for w in ws)
         x1 = max(w["bounding_rect"]["x"] + w["bounding_rect"]["width"] for w in ws)
@@ -433,6 +459,14 @@ def ocr_linhas(img, lingua="pt-BR"):
 def limpar(t):
     t = t.replace("\n", " ")
     t = t.replace("l<", "k").replace("I<", "k").replace("|<", "k")
+    t = re.sub(r"(?<=[a-zà-ÿ])xoar\b", "xar", t)              # "deixoar"
+    # crase so existe em à, às, àquele(s), àquela(s), àquilo: "bàrracudas" e "a" (27/12)
+    t = re.sub(r"[^\W\d_]*[àÀ][^\W\d_]*", lambda m: m.group() if re.fullmatch(r"às?|àquel[ea]s?|àquilo", m.group(), re.I)
+               else m.group().replace("à", "a").replace("À", "A"), t)
+    # o "x" lido como "»": "dei»ar" virava "dei ar" (27/12). So se a palavra com "x" existe
+    t = re.sub(r"[^\W\d_]+(?:[»«×][^\W\d_]+)+", lambda m: (
+        lambda w: w if _FREQ.get(w.lower(), 0) else m.group())(re.sub("[»«×]", "x", m.group())), t)
+    t = t.replace("@", "o")                    # "@ FIB", "ach@", "Cl@bopol", "@k?": e sempre um "o" (27/12)
     t = re.sub(r"[^\w\s.,!?;:'\"()\-…]", " ", t)
     t = t.replace("_", " ")
     t = re.sub(r"\s+([.,!?;:…])", r"\1", t)
@@ -442,10 +476,20 @@ def limpar(t):
     t = re.sub(r"(?<![\w(])\(\)(?=[a-zà-ÿ])", "O", t)
     t = re.sub(r"(?<![\w\d])0(?=[a-zà-ÿ])", "O", t)
     t = re.sub(r"(?<![\w\d])01(?=[?!])", "Oi", t)
+    # nomes do GTA que o OCR parte ou troca: "Cl bopol", "00bopol", "eluckinl Bell" (27/12)
+    t = re.sub(r"(?<!\w)[CGcg06O][l1I]?\s?[oO0]?\s?bopo[lLI1]\b", "Globopol", t)
+    t = re.sub(r",?\s+pé lá (?=(?:frente|lateral|direita|esquerda|porta|janela)\b)", " pela ", t)   # "ir, pé lá frente" (27/12)
+    t = re.sub(r"\b([Uu]ma|[Aa]) pro vinha\b", r"\1 provinha", t)        # "pegou uma provinha" (27/12)
+    # "ACabou" (27/12): 2 maiusculas no comeco so ficam se a palavra em minusculas nao existir
+    t = re.sub(r"\b[A-ZÀ-Ý]{2}[a-zà-ÿ]{3,}\b", lambda m: m[0].capitalize() if _FREQ.get(m[0].lower(), 0) else m[0], t)
+    t = re.sub(r"(?<!\w)A[Il]['’](?=[\s,.!?]|$)", "Aí", t)               # o acento do i lido como apostrofo
+    t = re.sub(r"(?<!\w)[CcEeGg][l1Ie]?uc-?kin(?:[l1I'’]+)?\s+Bell\b", "Cluckin' Bell", t)
+    # "A IAA, 0 FIB" / "A IAA 0": o artigo lido como zero (depois de virgula ou de sigla; "2 a 0" fica)
+    t = re.sub(r"((?:[^\W\d_],|\b[A-ZÀ-Ý]{2,},?)\s)0(?=\s+[^\W\d_]|\s*$)", r"\1o", t)
     # marcacao de idioma antes da fala ("[Espanhol] Vai, vai!" lido "Espanhol Vai, vai!"): nao e fala
-    t = _RE_IDIOMA.sub("", t)
+    t = _RE_IDIOMA.sub(lambda m: marcar_espanhol(m.group(), m.string[m.end():]) or "", t)
     # ...tambem depois de uma frase, na mesma legenda ("Bom dia. [Espanhol] Bom dia.", 18/11)
-    t = _RE_IDIOMA_MEIO.sub(" ", t)
+    t = _RE_IDIOMA_MEIO.sub(lambda m: marcar_espanhol(m.group(), m.string[m.end():]) or " ", t)
     # travessao solto grudado no comeco de uma palavra no meio da frase ("então -só deixa"): lixo do
     # OCR. Hifen DENTRO da palavra ("viva-voz") e o travessao de dialogo ("- Ei. - Tipo") ficam
     t = re.sub(r"([^\W\d_][,;:]?\s)[-–—](?=[^\W\d_])", r"\1", t)
@@ -475,11 +519,192 @@ def isolar_contorno(img, lo=205, escuro=110, raio=7):
     return Image.fromarray(np.where(claro & perto, 0, 255).astype(np.uint8)).convert("RGB")
 
 
+def so_branco(img, lo=200, sat=45):
+    """So o BRANCO puro (claro e sem cor) em preto sobre branco. Legenda sem fundo em cima da agua com
+    textura (GTA 6 mergulhando, 29/11): 120 recortes com 0 palavras estranhas, contra 100 da leitura
+    normal e 13 do contorno. O nome colorido some (ele vem da leitura normal)."""
+    a = np.asarray(img.convert("RGB")).astype(np.int16)
+    m = (a.min(-1) >= lo) & (a.max(-1) - a.min(-1) <= sat)
+    return Image.fromarray(np.where(m, 0, 255).astype(np.uint8)).convert("RGB")
+
+
 def suavizar(img, lo=90, hi=200):
     """So o que e claro (texto branco) em preto sobre branco: 2a opiniao para o OCR."""
     g = np.asarray(img).min(-1).astype(np.float32)
     v = np.clip((g - lo) / (hi - lo), 0, 1)
     return Image.fromarray((255 - v * 255).astype(np.uint8), "L").convert("RGB")
+
+
+def letra_viva(img, lo=150, hi=240):
+    """Como o suavizar, mas pelo canal mais CLARO: o nome colorido (verde, amarelo, lilas) tambem fica.
+    Medido no "Policial Wilson: Anda!" (27/12): 17 de 17 certas; o suavizar apagava o nome."""
+    g = np.asarray(img).max(-1).astype(np.float32)
+    v = np.clip((g - lo) / (hi - lo), 0, 1)
+    return Image.fromarray((255 - v * 255).astype(np.uint8), "L").convert("RGB")
+
+
+def letra_isolada(img, alt, lo=190, hi=250):
+    """Como a letra_viva, e sem as manchas claras do cenario: tudo que e maior que uma letra (`alt` = altura da
+    linha) sai. O contorno escuro separa a letra da mancha. Medido na jaqueta clara (27/12): 52 de 68 frases
+    inteiras, contra 41 da leitura normal."""
+    from scipy import ndimage
+    g = np.asarray(img).max(-1).astype(np.float32)
+    v = np.clip((g - lo) / (hi - lo), 0, 1)
+    grupos, _ = ndimage.label(v > 0.25)
+    for k, s in enumerate(ndimage.find_objects(grupos), 1):
+        if s[0].stop - s[0].start > 1.35 * alt or s[1].stop - s[1].start > 1.8 * alt:
+            v[s][grupos[s] == k] = 0
+    return Image.fromarray((255 - v * 255).astype(np.uint8), "L").convert("RGB")
+
+
+def linhas_de_texto_branco(faixa):
+    """Onde ha letra branca com contorno escuro nesta faixa: varias linhas de pixels seguidas com muitas
+    passagens branco -> escuro. Conta barata (~3 ms) antes de gastar outro OCR. -> (cima, baixo) ou None"""
+    a = np.asarray(faixa)
+    claro, escuro = a.min(-1) > 205, a.max(-1) < 75
+    k = max(2, round(faixa.width / 480))
+    n = (claro[:, :-k] & escuro[:, k:]).sum(1) >= 6
+    grupos, ini = [], None
+    for y, v in enumerate(list(n) + [False]):
+        if v and ini is None:
+            ini = y
+        elif not v and ini is not None:
+            if y - ini >= 6:
+                grupos.append((ini, y))
+            ini = None
+    return (grupos[0][0], grupos[-1][1]) if grupos else None
+
+
+def resgatar_legenda(img, y_min, dic=None):
+    """A leitura normal nao achou legenda, mas ha letra branca na faixa dela: le de novo so as linhas com
+    letra e com o claro em preto sobre branco ("Policial Wilson: Anda!" em cima da mesa clara sumia, 27/12). So
+    vale com "Nome:", para nao ler o cenario. -> (bloco ou None, tentou)"""
+    x0, y0 = int(img.width * 0.12), max(0, int(y_min))
+    faixa = img.crop((x0, y0, int(img.width * 0.88), img.height))
+    onde = linhas_de_texto_branco(faixa) if faixa.height >= 20 else None
+    if not onde:
+        return None, False
+    m = max(12, faixa.width // 48)              # folga em cima e embaixo (30 px em 1450: 12 de 12 certas)
+    cima = max(0, onde[0] - m)
+    faixa, y0 = faixa.crop((0, cima, faixa.width, min(faixa.height, onde[1] + m))), y0 + cima
+    f = 1.0 if faixa.width >= 1200 else 1450 / faixa.width      # ampliar a grande so piora (medido)
+    grande = faixa.resize((int(faixa.width * f), int(faixa.height * f)), Image.LANCZOS) if f > 1 else faixa
+    for limpa in (letra_viva, lambda g: letra_isolada(g, 46 * g.width / 1300)):    # 46 px: a maior linha vista em 1300
+        linhas = [(l[0], l[1] / f + x0, l[2] / f + y0, l[3] / f + x0, l[4] / f + y0) + tuple(l[5:])
+                  for l in ocr_linhas(limpa(grande))]
+        bloco = achar_legenda(img, linhas=linhas, dic=dic, y_min=y_min) if linhas else None
+        if bloco and re.match(r"^\W{0,2}[A-ZÀ-Ý][^:]{1,30}:\s*\S", " ".join(l[0] for l in em_ordem(bloco))):
+            return bloco, True
+    return None, True
+
+
+def _leitura_mais_inteira(a, b):
+    """`b` e a mesma legenda de `a` com palavras a mais? (as que ja estavam em `a` continuam la)"""
+    wa, wb = ([normalizar(w) for w in re.findall(r"[^\W_]+", t)] for t in (a, b))
+    return bool(wa) and len(wb) > len(wa) and len(b) >= len(a) + 2 and sum(w in wb for w in wa) >= 0.75 * len(wa)
+
+
+def nome_minusculo(texto, nomes):
+    """"cal. Ah, qual é" / "cal Ah, qual é" -> "Cal: Ah, qual é": o OCR leu o nome sem a maiuscula e sem os dois
+    pontos. Legenda nao comeca com nome proprio em minuscula, entao so pode ser o rotulo. (27/12)"""
+    m = re.match(r"^\W{0,2}([a-zà-ÿ][\wÀ-ÿ]{2,})\s*[.,;:'’\-]{0,2}\s+(?=[\"'¿¡\-]?[A-ZÀ-Ý])", texto or "")
+    dono = next((n for n in nomes if " " not in n and normalizar(n) == normalizar(m.group(1))), "") if m else ""
+    return f"{dono}: {texto[m.end():]}" if dono else texto
+
+
+def sem_pedacos(cands, lidas, conhecida):
+    """Entre as leituras da mesma legenda, tira a que e so um PEDACO de outra. A nota conta palavra que nao existe,
+    e "A IAA o" ganhava de "A IAA, o FIB, CC, Globopol." (27/12). O que falta tem de ser texto de verdade:
+    palavra conhecida, sigla, nome com maiuscula, ou algo lido igual em 2 das `lidas`."""
+    pal = lambda t: re.findall(r"[^\W_]+(?:'[^\W_]+)?", t or "")
+    vistos = [{normalizar(w) for w in pal(t)} for t in lidas if t]
+
+    def serve(w):
+        n = normalizar(w)
+        return bool(re.fullmatch(r"[A-ZÀ-Ý]{2,5}|[A-ZÀ-Ý][a-zà-ÿ]{3,}'?", w) or conhecida(w)
+                    or sum(n in v for v in vistos) >= 2)
+
+    def pedaco(a, b):
+        na = {normalizar(w) for w in pal(a)}
+        extras = [w for w in pal(b) if normalizar(w) not in na]
+        return bool(extras) and _leitura_mais_inteira(a, b) and all(serve(w) for w in extras)
+    return [a for a in cands if not any(pedaco(a, b) for b in cands if b is not a)] or cands
+
+
+def _em_fileiras(linhas):
+    """Junta os pedacos que estao na mesma altura ("Cal:" e "Ah, qual é") numa linha so."""
+    saida = []
+    for l in em_ordem(linhas):
+        u = saida[-1] if saida else None
+        if u and (l[2] + l[4]) / 2 - (u[2] + u[4]) / 2 < 0.5 * (u[4] - u[2]):
+            saida[-1] = (u[0] + " " + l[0], min(u[1], l[1]), min(u[2], l[2]), max(u[3], l[3]), max(u[4], l[4])) + tuple(u[5:])
+        else:
+            saida.append(tuple(l))
+    return saida
+
+
+def _acrescentar(a, b, conhecida):
+    """A linha `a` com o que so a releitura `b` tem no fim ou no comeco. O que `a` ja tinha nao muda: "...vou deixar
+    isso estragar minha vida," + "ok?" (a releitura inteira trazia "dei ar", 27/12). Lixo nao entra."""
+    pa, pb = limpar(a).split(), limpar(b).split()
+    na, nb = [normalizar(w) for w in pa], [normalizar(w) for w in pb]
+    if not pa or not pb:
+        return a
+
+    def bom(ps):
+        return bool(ps) and all(not w[:1].islower() or conhecida(w) for p in ps for w in re.findall(r"[^\W\d_]+", p)) \
+            and any(re.search(r"[^\W\d_]", p) for p in ps)
+    nova = " ".join(pa)
+    for n in (2, 1):
+        i = next((k for k in range(len(nb) - n, -1, -1) if nb[k:k + n] == na[-n:]), None) if len(na) >= n else None
+        if i is not None and (n == 2 or len(na[-1]) >= 3):
+            if i + n < len(pb) and bom(pb[i + n:]):
+                nova += " " + " ".join(pb[i + n:])
+            break
+    for n in (2, 1):
+        i = next((k for k in range(len(nb) - n + 1) if nb[k:k + n] == na[:n]), None) if len(na) >= n else None
+        if i is not None and (n == 2 or len(na[0]) >= 3):
+            if i > 0 and ":" not in nova[:32] and bom(pb[:i]):
+                nova = " ".join(pb[:i]) + " " + nova
+            break
+    return nova if nova != " ".join(pa) else a
+
+
+def completar_legenda(img, bloco, y_min=None, dic=None, com_nomes=False):
+    """A leitura acabou sem ponto final: o OCR pode ter perdido o fim da linha, onde o fundo clareia ("A IAA, o
+    FIB, CC, Globopol." saia "A IAA 0", 27/12). Le de novo a linha INTEIRA da tela, so com o branco forte.
+    Medido: 21 de 30 com o final, contra 10. -> bloco mais completo ou None"""
+    antes = limpar(" ".join(l[0] for l in em_ordem(bloco)))
+    ruins = dic.desconhecidas(antes) if dic is not None and dic.ok else 0
+    # sem o "Nome:" num video que tem nomes, ou com palavra que nao existe: tambem ficou pela metade
+    # ("porra do frango do euckin' Bell...")
+    if not antes or (re.search(r"[.!?…]\W*$", antes) and not ruins and (not com_nomes or ":" in antes[:32])):
+        return None
+    alt = max(8, max(l[4] - l[2] for l in bloco))
+    x0, x1 = int(img.width * 0.08), int(img.width * 0.92)
+    y0 = max(0, int(min(l[2] for l in bloco) - 0.6 * alt))
+    y1 = min(img.height, int(max(l[4] for l in bloco) + 0.6 * alt))
+    linhas = [(l[0], l[1] + x0, l[2] + y0, l[3] + x0, l[4] + y0) + tuple(l[5:])
+              for l in ocr_linhas(letra_isolada(img.crop((x0, y0, x1, y1)), alt))]
+    novo = achar_legenda(img, linhas=linhas, dic=dic, y_min=y_min) if linhas else None
+    if not novo:
+        return None
+    from .leitor import Leitor
+    de, para = _em_fileiras(bloco), _em_fileiras(novo)
+    if len(de) == len(para):
+        junto = [(_acrescentar(a[0], b[0], Leitor._conhecida),) + tuple(b[1:]) for a, b in zip(de, para)]
+        if any(j[0] != a[0] for j, a in zip(junto, de)):
+            return junto
+    # o meio veio estragado: a releitura inteira, se tiver menos palavra que nao existe
+    depois = limpar(" ".join(l[0] for l in em_ordem(novo)))
+    estranhas = lambda t: sum(not Leitor._conhecida(w) for w in re.findall(r"(?<!\w)[a-zà-ÿ]{2,}", t))
+    if estranhas(depois) > max(0, estranhas(antes) - 1):
+        return None
+    if _leitura_mais_inteira(antes, depois) or (
+            ruins and len(depois) >= len(antes) - 1 and dic.desconhecidas(depois) < ruins
+            and semelhanca(normalizar(antes), normalizar(depois)) >= 0.75):
+        return novo
+    return None
 
 
 def em_ordem(linhas):
@@ -641,7 +866,37 @@ def eh_texto_de_tela(b):
     return len(b) >= 4 and len(limpar(" ".join(l[0] for l in b)).split()) >= 12
 
 
-def achar_legenda(img, linhas=None, dic=None, motivos=None, textos_tela=None, y_min=None):
+def separar_colchetes(linhas):
+    """O que esta entre [ ] e SEMPRE do narrador (pedido do usuario, 27/12), junto da fala de alguem ou nao:
+    "Cliente: ...outros lugares." / "[NOVE MESES ATRÁS]". A etiqueta de idioma ("[Espanhol]") nao e lida.
+    -> (linhas sem isso, [textos])"""
+    fica, textos = [], []
+    for l in linhas:
+        def tira(m):
+            dentro = m.group(1).strip()
+            if len(re.findall(r"[^\W\d_]", dentro)) < 3 or _IDIOMA.match(dentro + " x") or (
+                    " " not in dentro and not dentro.isupper() and any(
+                        difflib.SequenceMatcher(None, normalizar(dentro), i).ratio() >= 0.6 for i in
+                        ("espanhol", "ingles", "frances", "italiano", "alemao", "russo", "chines", "japones",
+                         "coreano", "crioulo", "portugues"))):       # "[Esppnhol]", "[Espanlnpll]"
+                return m.group()
+            textos.append(limpar(dentro).strip(" .,:;-()'\""))
+            return " "
+        t = re.sub(r"\[([^\[\]]{3,80})\]", tira, l[0])
+        if t == l[0]:
+            # o OCR perdeu um dos colchetes: vale se a linha toda e em maiusculas
+            m = re.match(r"^\W{0,2}\[([^\[\]]{4,60})$|^([^\[\]]{4,60})\]\W{0,2}$", l[0])
+            d = (m.group(1) or m.group(2)) if m else ""
+            letras = re.findall(r"[^\W\d_]", d)
+            if len(letras) >= 4 and sum(c.isupper() for c in letras) >= 0.85 * len(letras) and ":" not in d:
+                textos.append(limpar(d).strip(" .,:;-()'\""))
+                continue
+        if re.search(r"\w", t):
+            fica.append((re.sub(r"\s+", " ", t).strip() if t != l[0] else l[0],) + tuple(l[1:]))
+    return fica, textos
+
+
+def achar_legenda(img, linhas=None, dic=None, motivos=None, textos_tela=None, y_min=None, letreiros=None):
     """Na parte de baixo de um video, acha o bloco que e a LEGENDA: centralizado na horizontal
     (titulo de capitulo do YouTube, relogio e botoes ficam de lado), com cara de frase.
     Entre varios, fica com o que tem mais texto e esta mais embaixo. -> linhas do bloco ou None.
@@ -660,9 +915,24 @@ def achar_legenda(img, linhas=None, dic=None, motivos=None, textos_tela=None, y_
         if motivos is not None:
             motivos.append((t[:60], m))
 
+    # linha por linha: o aviso da Sala colado embaixo da legenda nao pode levar a legenda junto
+    from .limpeza import texto_da_sala
+    for l in [l for l in linhas if texto_da_sala(l[0])]:
+        fora(l[0], "tela da Sala 3D")
+    linhas = [l for l in linhas if not texto_da_sala(l[0])]
+
     for b in agrupar_blocos(linhas):
         b = em_ordem(b)
         x0, x1 = min(l[1] for l in b), max(l[3] for l in b)
+        if (letreiros is not None and abs((x0 + x1) / 2 / w - 0.5) <= 0.25
+                and (y_min is None or (min(l[2] for l in b) + max(l[4] for l in b)) / 2 >= y_min)):
+            b, entre = separar_colchetes(b)
+            for t in entre:
+                letreiros.append((t, True))
+                fora(t, "letreiro da cena")
+            if not b:
+                continue
+            x0, x1 = min(l[1] for l in b), max(l[3] for l in b)
         bruto = " ".join(l[0] for l in b)
         t = limpar(bruto)
         # capitulo do YouTube na barra do player ("Final go... >"): o limpar tira a setinha
@@ -689,6 +959,15 @@ def achar_legenda(img, linhas=None, dic=None, motivos=None, textos_tela=None, y_
         if abs((x0 + x1) / 2 / w - 0.5) > (0.25 if com_nome else 0.12):
             fora(t, "fora do centro")
             continue                                   # legenda e centralizada
+        # letreiro da cena: "[DINHEIRO NA HORA]" (o jogo poe entre colchetes; placa da rua nao tem)
+        letras = re.findall(r"[^\W\d_]", t)
+        if (letreiros is not None and not com_nome and len(b) == 1 and 4 <= len(letras) and len(t) <= 60
+                and sum(ch.isupper() for ch in letras) >= 0.85 * len(letras)):
+            colchete = bool(re.search(r"^\W{0,2}\[|\]\W{0,2}$", bruto))
+            letreiros.append((t.strip(" .,:;-()'\""), colchete))
+            if colchete:
+                fora(t, "letreiro da cena")
+                continue
         # menu de escolhas (Cyberpunk: "Fale sobre Westbrook" / "Quantos maridos..."): 3+ linhas
         # ALINHADAS A ESQUERDA (mesmo x inicial, larguras diferentes); legenda e centralizada
         if len(b) >= 3 and not com_nome:
@@ -897,7 +1176,7 @@ def palavra_comum(t):
 class Dicionario:
     TROCAS = [("ri", "n"), ("rn", "m"), ("m", "rn"), ("ii", "n"), ("cl", "d"), ("vv", "w"),
               ("1", "l"), ("0", "o"), ("I", "l"), ("l", "I"), ("l", "i"), ("i", "l"),
-              ("e", "c"), ("c", "e")]          # "fiea atrás de mim" = "fica" (GTA 6, 18/11)
+              ("e", "c"), ("c", "e"), ("e", "ç"), ("g", "ç"), ("y", "x")]      # "engraeado" (27/12); "fiea atrás de mim" = "fica" (GTA 6, 18/11)
     ACENTOS = {"a": "áãâà", "e": "éê", "i": "í", "o": "óõô", "u": "ú", "c": "ç"}
 
     def __init__(self):
@@ -928,6 +1207,20 @@ class Dicionario:
             return f >= (20000 if len(p) <= 2 else 300 if len(p) == 3 else 1)
         if "-" in p:
             return all(self.conhece(x) for x in p.split("-"))
+        return self.forma_de_verbo(p)
+
+    _FORMAS = {"ar": "am|ei|ou|amos|aram|ava|avam|em|emos|aria|ariam|asse|assem", "er": "emos|iam|essem",
+               "ir": "imos|iam|iram|issem"}
+
+    def forma_de_verbo(self, p):
+        """Conjugacao que nao esta no dicionario, de um verbo que esta (com o gerundio): "fofocam", de "fofocar" /
+        "fofocando". Era partida em "fofo cam" e a voz falava assim (27/12)."""
+        for v, formas in self._FORMAS.items():
+            for f in formas.split("|"):
+                r = p[:-len(f)] if p.endswith(f) else ""
+                if (len(r) >= 4 and r.isalpha() and self.freq.get(r + v, 0) >= 100
+                        and self.freq.get(r + v[0] + "ndo", 0) >= 20):
+                    return True
         return False
 
     def desconhecidas(self, texto):
@@ -1032,6 +1325,8 @@ class Dicionario:
 
     def separar_grudadas(self, tok):
         """Palavra desconhecida que e duas conhecidas grudadas (o OCR come o espaco em letra miuda)."""
+        if self.forma_de_verbo(tok.strip(".,!?;:…\"'()-").lower()):
+            return tok                     # "fofocam" nao e "fofo" + "cam"
         m = re.match(r"^(\W*)([^\W\d_]+)(\W*)$", tok)
         if not m or len(m.group(2)) < 4:
             return tok
@@ -1154,9 +1449,44 @@ class Dicionario:
             return a + ", " + b
         return re.sub(r"(?<![\w,])([^\W\d_]+),([^\W\d_]+)(?![\w])", troca, texto)
 
+    _CLITICOS = {"me", "te", "se", "lhe", "lhes", "nos", "vos", "lo", "la", "los", "las"}
+
+    def _pontuacao_no_meio(self, texto):
+        """Ponto, hifen, dois-pontos ou apostrofo que o OCR pos entre as letras (29/11, legenda em cima da
+        agua): "pesso.as" -> "pessoas", "lembran-ças" -> "lembranças", "Essa-é-a" -> "Essa é a",
+        "chegar-no" -> "chegar no", "vocês:podem" -> "vocês podem". Hifen de verdade ("fale-me",
+        "guarda-chuva"), "d'água" e o nome antes dos dois pontos ("Kyle:Tô") ficam."""
+        def troca(m):
+            a, s, b = m.group(1), m.group(2), m.group(3)
+            junta = a + b
+            ka, kb = len(a) >= 2 and self.conhece(a), len(b) >= 2 and self.conhece(b)
+            if s == "-" and (b.lower() in self._CLITICOS or self.freq.get((a + "-" + b).lower(), 0)):
+                return m.group(0)
+            if s in ":." and b[:1].isupper():
+                return m.group(0)
+            if self.conhece(junta) and not (ka and kb):
+                return junta
+            curta = {"é", "e", "a", "o", "os", "as", "no", "na", "nos", "nas", "um", "uma", "de", "do", "da", "que", "pra"}
+            if (ka or a.lower() in curta) and (kb or b.lower() in curta):
+                # (hifen entre duas palavras "cheias" e palavra composta: "guarda-chuva", "bem-vindo")
+                if s != "-" or a.lower() in curta or b.lower() in curta:
+                    return a + " " + b
+            return m.group(0)
+        for _ in range(3):
+            novo = re.sub(r"(?<![\w'.\-:])([^\W\d_]+)([.\-:'])([^\W\d_]+)(?![\w])", troca, texto)
+            if novo == texto:
+                break
+            texto = novo
+        texto = re.sub(r"\.(?=[?!])", "", texto)                    # "certo.?"
+        texto = re.sub(r"^[\s,;:.)\]]+(?=\w)", "", texto)            # ", Eu tenho!"
+        if ")" in texto and "(" not in texto:
+            texto = re.sub(r"\s*\)\s*", " ", texto).strip()           # "tem algo errado, ) ok?"
+        return texto
+
     def consertar(self, texto):
         out, inicio = [], True
         texto = self._virgula_no_meio(texto)
+        texto = self._pontuacao_no_meio(texto)
         # "H" lido como "1--l"/"I-I" no meio da fala ("1--losea" -> "Hosea", "1--lobart" -> "Hobart")
         texto = re.sub(r"(?<![\w-])[1Il|]-{1,2}[lI|1](?=[a-zà-ÿ]{2})", "H", texto)
         texto = self._separar_texto(texto)
@@ -1308,7 +1638,7 @@ _VERBOS_OBJETIVO = set("""derrote siga va vá pegue mate encontre volte proteja 
  passe faça faca aguarde ganhe aposte vença venca assista termine participe
  voe pouse pilote decole aterrisse limpe estacione despiste livre-se
  escolte manobre detenha desamarre ache peça peca impeça impeca intercepte neutralize rastreie
- confronte interrogue sequestre""".split())
+ confronte interrogue sequestre lide decida rasteje pare examine""".split())
 
 
 _LIGACAO_NOME = {"da", "do", "de", "das", "dos"}
@@ -1550,7 +1880,7 @@ _IDIOMA = re.compile(r"^[\s(\[]*(?:espanhol|ingl[eê]s|franc[eê]s|italiano|alem
 def tirar_idioma(t):
     """ "Espanhol ' Ai, Santa Bárbara..." / "(Espanhol) Ai..." -> "Ai, Santa Bárbara...": a etiqueta
     de idioma da legenda nao e fala (era lida em voz alta)."""
-    return _IDIOMA.sub("", t, count=1)
+    return _IDIOMA.sub(lambda m: marcar_espanhol(m.group(), m.string[m.end():]) or "", t, count=1)
 
 
 _CORES = [(12, "vermelho"), (45, "laranja"), (65, "amarelo"), (90, "verde-limão"), (150, "verde"),
@@ -1566,7 +1896,8 @@ def cor_do_nome(img, linha, escala=1.0):
     t, x0, y0, x1, y1 = linha[:5]
     # (o nome as vezes vem numa linha so dele: "Pessoa local:" separado da fala, outra cor)
     m = (re.match(r"^\W{0,3}([A-ZÀ-Ýa-zà-ÿ][^:;]{1,28}?)\s*[:;](?:\s+\S|\s*$)", t)
-         or re.match(r"^\W{0,3}((?:Pessoas?|Policial|Policiais|Turistas?|Transeuntes?)\s[a-zà-ÿ']{2,14})\s+[A-ZÀ-Ý]", t))
+         # (e com ":" lido como ".": "Pessoa desconhecida. Ah, é? Como assim?" ficava sem cor, 28/12)
+         or re.match(r"^\W{0,3}((?:[Pp]essoas?|Policial|Policiais|Turistas?|Transeuntes?)\s\W?[a-zA-Zà-ÿ']{2,14})[.,'’-]?\s+[A-ZÀ-Ý]", t))
     if not m or img is None:
         return None
     try:
@@ -1622,6 +1953,32 @@ _PAPEL_SEM_DOIS_PONTOS = re.compile(r"(?:^|(?<=[.!?…]))\s*((?:Pessoas?|Policia
                                     r"\s[a-zà-ÿ']{2,14})\s+(?=[A-ZÀ-Ý])")
 
 
+def separar_cinza(img, linhas):
+    """GTA 6: a resposta de quem esta longe (radio da policia, atendente) sai sem nome, em CINZA, embaixo da
+    legenda branca: "Lucia: Ah, merda! (...)" / "O que ela tá dizendo?" saia tudo na voz da Lucia (27/12).
+    Brilho medido: branca 244+, cinza 147-151. Pelo canal mais claro, para nome colorido nao contar como cinza.
+    -> (linhas brancas, linhas cinzas)"""
+    if len(linhas) < 2:
+        return linhas, []
+    v = [float(np.percentile(np.asarray(img.crop((int(l[1]), int(l[2]), int(l[3]) + 1, int(l[4]) + 1))).max(-1), 96))
+         for l in linhas]
+    if max(v) < 200:
+        return linhas, []
+    # (sobre fundo claro, a pele, o cinza mede ate 0,82 da branca: "Uau." do Jason saia com a Lucia. Em 1.420 linhas
+    # guardadas, nenhuma branca abaixo de 0,90, 28/12)
+    cinza = [0.45 * max(v) < x < 0.85 * max(v) and ":" not in l[0][:25] for x, l in zip(v, linhas)]
+    return [l for l, c in zip(linhas, cinza) if not c], [l for l, c in zip(linhas, cinza) if c]
+
+
+def _pessoa_picada(t):
+    """O OCR picota o papel de quem fala: "Pés s a beal: Ah, não" = "Pessoa local: Ah, não" (saiu na voz da
+    Lucia, com o nome falado junto, 27/12)."""
+    def troca(m):
+        p2 = m.group(1).split()
+        return _papel_canonico("Pessoa " + "".join(p2)) + ":"
+    return re.sub(r"(?<![^\W\d_])P[eéê]\s?s\s?s\s?[o0]?\s?a\s+((?:[^\W\d_]{1,12}\s){0,2}[^\W\d_]{1,13})\s?:", troca, t)
+
+
 def separar_falantes(linhas):
     """Bloco com VARIAS legendas empilhadas (multidao: "Lucia: Dinheiro no balcão! Pessoa local: Que
     bairro de merda. Atendente: Tá, tá...") -> [(nome, texto), ...] na ordem da tela, um por pessoa.
@@ -1629,6 +1986,7 @@ def separar_falantes(linhas):
     primeira, com o "Pessoa local:" falado junto (GTA 6, 18/11 00:15). Sem nome no meio: 1 item."""
     if not linhas:
         return []
+    linhas = [(_pessoa_picada(l[0]),) + tuple(l[1:]) for l in linhas]
     linhas = [consertar_prefixo(l) for l in linhas]
     tudo = " ".join(l[0] for l in linhas).strip()
     from .identidade import nomes_proprios
@@ -1636,6 +1994,14 @@ def separar_falantes(linhas):
     for m in _NOME_NO_MEIO.finditer(tudo):
         if _cara_de_nome(m.group(1)):
             marcas.append((m.start(1), m.end(1), m.group(1), False))
+    # linha que COMECA com "Nome:" e outra pessoa, mesmo se a de cima acabou em virgula ("...de sentença," /
+    # "Policial Wilson: Tá na área há dez anos": o "Tá" se perdia, 27/12)
+    ini = 0
+    for l in linhas:
+        m = re.match(r"([A-ZÀ-Ý][\wÀ-ÿ'\-]{2,20}(?: [A-ZÀ-Ý][\wÀ-ÿ'\-]{1,20})?)\s?:\s+[A-ZÀ-Ý¿¡\"]", l[0])
+        if ini and m and _cara_de_nome(m.group(1)):
+            marcas.append((ini + m.start(1), ini + m.end(1), m.group(1), False))
+        ini += len(l[0]) + 1
     for m in _NOME_NO_MEIO_SOLTO.finditer(tudo):
         if m.group(1).lower() in nomes_proprios():
             marcas.append((m.start(1), m.end(1), m.group(1), False))

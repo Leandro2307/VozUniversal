@@ -164,6 +164,13 @@ def iniciar(nucleo, porta):
             return web.Response(status=404, text="sem jogo")
         return web.Response(body=jpg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
+    async def suspeita(req):
+        from .suspeitas import arquivo_da_pagina
+        arq = arquivo_da_pagina(nucleo.suspeitas, req.match_info["arq"])
+        if not arq:
+            return web.Response(status=404, text="Essa fala não está mais guardada.")
+        return web.FileResponse(arq, headers={"Cache-Control": "no-store"})
+
     async def acao(req):
         nome = req.match_info["nome"]
         try:
@@ -215,7 +222,7 @@ def iniciar(nucleo, porta):
             for k, v in d.items():
                 if k in ("volume", "velocidade", "motor", "visao", "escuta", "auto_regiao", "jogo_fixo",
                          "interromper_ao_avancar", "acelerar_se_atrasado", "abafar_jogo", "abafar_nivel",
-                         "voz_unica"):
+                         "voz_unica", "sotaque_espanhol", "pc_livre"):
                     n.mudar_config(k, v)
         elif nome == "fonte":
             n.pedir(lambda: n.mudar_fonte(d.get("tipo", "auto"), d.get("hwnd", 0), d.get("monitor", 0)))
@@ -223,6 +230,19 @@ def iniciar(nucleo, porta):
             controlar_janela(d.get("acao"))
         elif nome == "pausar":
             n.alternar_pausa()
+        elif nome == "marcar_erro":
+            if d.get("n") and n.suspeitas:
+                n.suspeitas.anotar(d["n"], d.get("nota"))
+            else:
+                n.marcar_erro()
+        elif nome == "ver_suspeitas":
+            from .suspeitas import arquivo_da_pagina, ultimo_relatorio
+            rel = (f"http://127.0.0.1:{getattr(n, 'porta_painel', porta)}/suspeitas/relatorio.html"
+                   if arquivo_da_pagina(n.suspeitas, "relatorio.html") else ultimo_relatorio())
+            if rel:
+                os.startfile(rel)
+            else:
+                log("Nenhuma fala guardada ainda.")
         elif nome == "repetir":
             n.pedir(n.repetir)
         elif nome == "calar":
@@ -276,6 +296,7 @@ def iniciar(nucleo, porta):
     app.router.add_get("/api/estado", estado)
     app.router.add_get("/api/quadro", quadro)
     app.router.add_get("/api/janelas", janelas)
+    app.router.add_get("/suspeitas/{arq}", suspeita)
     app.router.add_get("/api/amostra/{vid}", amostra_get)
     app.router.add_post("/api/amostra/{vid}", amostra_post)
     app.router.add_post("/api/{nome}", acao)

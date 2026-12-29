@@ -59,7 +59,7 @@ _pal("sr mr dr monsieur sir", ("s", "m", 3), ("i", "adulto", 1.0))
 _MASC_EM_A = set("""mattia luca nicola elia joshua ezra jonah misha
  batista akira kenta yuta""".split())
 
-_FEM_SUFIXO = re.compile(r"(ora|eira|ária|aria|esa|isa|triz|ã|ina|ona)$")
+_FEM_SUFIXO = re.compile(r"(ora|eira|ária|aria|esa|isa|triz|ã|ina|ona|[^d]ete)$")    # "garçonete" (02/12: virou homem)
 _MAS_SUFIXO = re.compile(r"(or|eiro|ário|ario|ês|ão|ino|ão|ista)$")
 _NEUTRAS = {"testemunha", "pessoa", "crianca", "vitima", "guarda", "sentinela", "recruta", "pirata",
             "guia", "vigia", "celebridade", "autoridade", "criatura", "figura", "sombra", "voz",
@@ -572,7 +572,8 @@ class Elenco:
                 f.update(categoria=v.get("categoria", "mulher"), voz=reservada, tom=1.0, vel=1.0,
                          confianca=1.0, fixo=True, pistas=["voz exclusiva do banco"])
             pistas = []
-            if novo:
+            if novo or (not f.get("pistas") and not f.get("fixo") and f["falas"] <= 20):
+                # ficha antiga sem pista nenhuma: as regras do nome podem ter melhorado ("Garçonete")
                 pistas += pistas_nome(nome)
             if eh_generico(nome):
                 # "Pessoa desconhecida" e muita gente: um "obrigada" de uma deixou TODAS com voz de mulher

@@ -92,6 +92,12 @@ PADRAO = {
     "escuta": True,                # ouvir a voz original do jogo (homem/mulher/crianca), ate em legenda sem nome
     "escuta_espera_s": 0.5,        # quanto esperar (desde a legenda aparecer) ouvindo a voz antes de falar
     "escuta_certeza": 0.35,        # certeza minima para trocar o narrador por voz de homem/mulher
+    "pc_livre": False,             # PC so para o Voz Universal (sem jogo nele): le e fala bem mais cedo (27/12)
+    "sotaque_espanhol": True,      # legenda "[Espanhol] ...": a voz le o portugues com sotaque espanhol
+    "ler_objetivos": True,         # "Vá com o policial penal." (objetivo da missao): voz do narrador
+    "ler_letreiros": True,         # "[DINHEIRO NA HORA]" sozinho na tela: voz do narrador
+    "ler_placas": True,            # placa em ingles, espanhol, frances ou italiano (PS5 pela Sala 3D): o narrador diz em portugues
+    "placas_espera": 0.0,          # segundos olhando antes de falar (0 = na hora; ate 28/12 eram 3)
     "narrador_sem_nome": True,     # texto sem nome de quem fala: voz do narrador
     "auto_regiao": True,           # descobrir sozinho onde fica a caixa de dialogo
     "intervalo_ms": 110,
@@ -101,7 +107,8 @@ PADRAO = {
     "sumiu_ms": 450,
     "memoria_s": 8,
     "interromper_ao_avancar": False,   # False: a fala anterior acelera para alcancar (nao corta)
-    "acelerar_ate": 1.35,
+    "guardar_suspeitas": True,    # guarda as falas estranhas em diagnostico\\suspeitas
+    "acelerar_max": 1.5,           # teto da pressa para alcancar a legenda; so com a fila cheia (era 1,6 a toda hora)
     "legenda_altura_min": 0.62,    # so le legenda com o meio abaixo desta altura do video (embaixo, no centro)
     "ler_texto_tela": False,       # texto escrito na cena (celular, carta): desligado, so legendas
     "pular_atual_apos": 3,         # legendas atras para cortar a que toca (3 encavaladas: pula so a do meio)
@@ -138,13 +145,23 @@ PADRAO = {
 }
 
 
+def pedacos_voz(cfg):
+    """Tamanho dos pedacos da voz clonada. PC livre: comeca com 12 codigos (1o som em ~0,09 s, contra 0,19 s com
+    16) e sobra mais audio pronto do que antes (300 ms no pior caso; medido na RTX 3060 Ti, 27/12)."""
+    if cfg.get("pc_livre"):
+        return list(cfg.get("xtts_pedacos_livre") or [12, 16, 24, 32])
+    return list(cfg.get("xtts_pedacos") or [8, 12, 20, 32])
+
+
 def carregar_config():
     cfg = json.loads(json.dumps(PADRAO))
     salvo = ler_json(CONFIG, {}) or {}
     if not salvo.get("ajuste_2311") and salvo.get("estabilidade_ms") == 200:
         salvo["estabilidade_ms"] = 110       # config de antes (o padrao era 200)
+    if not salvo.get("ajuste_2912") and salvo.get("acelerar_max") == 1.6:
+        salvo["acelerar_max"] = 1.5          # config de antes (o padrao era 1,6)
     cfg.update(salvo)
-    cfg["ajuste_2311"] = True
+    cfg["ajuste_2311"] = cfg["ajuste_2912"] = True
     gravar_json(CONFIG, cfg)
     return cfg
 
@@ -322,3 +339,20 @@ def cabe(nome, ram_gb, vram_gb, contar_paginacao=False, avisar=True):
 
 def nome_de_arquivo(s):
     return re.sub(r'[\\/:*?"<>|]', "", s or "").strip() or "sem_nome"
+
+
+_ESPANHOL = collections.deque(maxlen=12)      # (quando, legenda) das ultimas marcadas com "[Espanhol]"
+
+
+def marcar_espanhol(etiqueta, texto):
+    """A etiqueta de idioma sai do texto; se era "[Espanhol]" (o OCR le "Ilsspanh ll"), a fala fica anotada."""
+    e, n = re.sub(r"^[il]+(?=.{6})", "", re.sub(r"\d", "", normalizar(etiqueta))), normalizar(texto)
+    if len(n) >= 3 and semelhanca(e, "espanhol") >= 0.65:
+        _ESPANHOL.append((time.time(), n))
+
+
+def em_espanhol(texto, agora=None):
+    """Esta fala (ou a legenda de onde ela saiu) veio marcada com "[Espanhol]" ha pouco?"""
+    n, agora = normalizar(texto), agora or time.time()
+    return len(n) >= 3 and any(agora - t <= 30 and (n == e or (len(n) >= 6 and n in e) or semelhanca(n, e) >= 0.8)
+                               for t, e in list(_ESPANHOL))

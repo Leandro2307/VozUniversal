@@ -28,6 +28,7 @@ class Diagnostico:
         self.trava = threading.Lock()
         self.arquivo = None
         self.ouvinte = None          # a bateria de testes escuta os eventos ao vivo
+        self.testemunha = None       # guarda as falas estranhas (nucleo/suspeitas.py)
 
     @staticmethod
     def limpar_antigos(sessoes=20, com_imagens=5):
@@ -59,11 +60,12 @@ class Diagnostico:
             return
         item = {"t": round(time.time() - self.t0, 3), "ev": tipo}
         item.update(campos)
-        if self.ouvinte:
-            try:
-                self.ouvinte(item)
-            except Exception:
-                pass
+        for ouvir in (self.ouvinte, self.testemunha):
+            if ouvir:
+                try:
+                    ouvir(item)
+                except Exception:
+                    pass
         if not self.arquivo:
             return
         try:

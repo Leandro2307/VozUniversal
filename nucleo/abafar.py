@@ -16,6 +16,7 @@ import time
 from .diagnostico import diag
 from .util import BASE, log
 
+SEGURA = 0.12          # segundos depois da voz (o som que ainda esta dentro do alto-falante)
 ESTADO = os.path.join(BASE, "abafar_estado.json")
 
 
@@ -130,21 +131,23 @@ class Abafador:
 
     def _passo(self):
         agora = time.time()
-        # ja na fila (ainda gerando) conta: o jogo abaixa antes e a voz comeca limpa
-        falando = self.narr.falando or not self.narr.audio.empty() or not self.narr.fila.empty()
-        if falando:
+        # so enquanto a voz SAI (o silencio do fim nao conta). Ja abafado e com outra fala a caminho,
+        # continua ate ela comecar, para nao ficar sobe-desce. Antes eram 0,4 s + 0,5 s + 0,6 s de
+        # subida: o jogo ficava 1,5 s abafado depois da voz acabar (26/12)
+        abafado = self.fator < 1.0 or self.fator_sala < 1.0
+        if self.narr.som_ligado() or (abafado and self.narr.vem_fala()):
             self.ult_fala = agora
         ligado = bool(self.cfg.get("abafar_jogo", True))
         cb = self.sala_cb
         if cb:
             nivel = min(1.0, max(0.0, float(self.cfg.get("abafar_nivel", 0.25))))
-            alvo = nivel if ligado and agora - self.ult_fala < 0.5 else 1.0
+            alvo = nivel if ligado and agora - self.ult_fala < SEGURA else 1.0
             if alvo != self.fator_sala:
                 # mesma curva do mixer: desce rapido, sobe devagar
                 if alvo < self.fator_sala:
                     self.fator_sala = max(alvo, self.fator_sala - 0.25)
                 else:
-                    self.fator_sala = min(alvo, self.fator_sala + 0.06)
+                    self.fator_sala = min(alvo, self.fator_sala + 0.12)
                 cb(self.fator_sala)
         elif self.fator_sala != 1.0:
             self.fator_sala = 1.0
@@ -155,15 +158,15 @@ class Abafador:
             diag.ev("abafar_alvo", exe=exe)
         if not exe:
             return
-        # abafado enquanto fala e mais 0,5 s (entre uma frase e outra nao fica sobe-desce)
+        # abafado enquanto fala e mais um instante
         nivel = min(1.0, max(0.0, float(self.cfg.get("abafar_nivel", 0.25))))
-        alvo = nivel if agora - self.ult_fala < 0.5 else 1.0
+        alvo = nivel if agora - self.ult_fala < SEGURA else 1.0
         if alvo == self.fator:
             return
         if alvo < 1.0 and (not self.sessoes or agora - self.ult_busca > 3):
             self.sessoes, self.ult_busca = self._buscar_sessoes(exe), agora
-        # desce rapido (~0,15 s) para nao cobrir o comeco da fala; sobe devagar (~0,6 s)
-        passo = 0.25 if alvo < self.fator else 0.06
+        # desce rapido (~0,15 s) para nao cobrir o comeco da fala; sobe em ~0,3 s
+        passo = 0.25 if alvo < self.fator else 0.12
         self.fator = max(alvo, self.fator - passo) if alvo < self.fator else min(alvo, self.fator + passo)
         if self.fator >= 1.0:
             self.restaurar()

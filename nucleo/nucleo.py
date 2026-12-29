@@ -15,14 +15,15 @@ from PIL import Image
 from .diagnostico import diag
 from .identidade import Elenco, ROTULOS, Visao
 from .leitor import Leitor, dividir_frases
-from .limpeza import (DitaHaPouco, Objetivos, SemNomeRepetida, aviso_do_ps5, botao_do_jogo, consertar_palavras_do_nome,
-                      nome_sem_fala, objetivo_com_dono, pedaco_de_objetivo, placar, prefixo_estragado,
-                      sujeira_no_comeco, tirar_dica, tirar_idioma)
+from .limpeza import (aviso_do_jogo, rotulo_sem_dois_pontos, texto_da_sala, rotulo_estragado, capitulo_do_video, letras_apagadas, sem_letreiro, DitaHaPouco, Objetivos, SemNomeRepetida, aviso_do_ps5, botao_do_jogo, consertar_nome_estragado,
+                      consertar_palavras_do_nome,
+                      nome_sem_fala, objetivo_com_dono, objetivo_no_fim, pedaco_de_objetivo, placar, prefixo_estragado,
+                      sujeira_no_comeco, tirar_dica, tirar_idioma, tirar_rotulos)
 from .perfil import Perfil
-from .tela import (Descobridor, DetectorVideo, Dicionario, eh_relogio,Janela, achar_legenda, capturar, em_ordem, limpar, ocr_linhas, regiao_em_tela,
+from .tela import (tem_buraco, completar_legenda, nome_minusculo, sem_pedacos, resgatar_legenda, separar_cinza, Descobridor, DetectorVideo, Dicionario, eh_relogio,Janela, achar_legenda, capturar, em_ordem, limpar, ocr_linhas, regiao_em_tela, so_branco,
                    separar_nome, separar_falantes, eh_figurante, tirar_idioma, nome_estavel, suavizar, isolar_contorno,
                    _PAPEIS, _papel_canonico)
-from .util import FIM, gravar_json, CONFIG, historico_log, log, normalizar, ouvir_log, semelhanca
+from .util import FIM, gravar_json, CONFIG, historico_log, log, normalizar, ouvir_log, semelhanca, pedacos_voz
 from .vozes import Banco, Narrador
 
 
@@ -44,6 +45,14 @@ def _ret_visivel(h):
     import win32gui
     return win32gui.GetWindowRect(h)
 
+def tirando_print(exe, titulo):
+    """A Ferramenta de Captura do Windows por cima da tela. Contava como video novo: calava a voz e ficava
+    2,5 s sem ler, na ida e na volta ("Policial Wilson: Anda!" se perdeu assim, 27/12)."""
+    t = (titulo or "").lower()
+    return (exe in ("snippingtool.exe", "screenclippinghost.exe", "screensketch.exe")
+            or t.startswith(("sobreposição da ferramenta de captura", "snipping tool overlay")))
+
+
 class Nucleo:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -58,13 +67,15 @@ class Nucleo:
         if cfg.get("fonte") == "sala":
             cfg["fonte"] = cfg.get("fonte_antes_sala") or "auto"
         self.narr = Narrador(cfg, self.banco, aviso=self.emitir)
+        self.suspeitas = None              # ligado pelo app.py (nucleo/suspeitas.py)
         from .abafar import Abafador
         from .sala import Sala
         self.exe_frente = ""               # programa da janela da frente (modo tela/video)
         self.jan = Janela(cfg)            # antes do abafador: a linha dele ja usa self.jan
         self._sem_nome = SemNomeRepetida(float(cfg.get("sem_nome_repete_s", 180)))
         self._dita = DitaHaPouco()
-        self._objetivos = Objetivos()
+        self._objetivos = Objetivos(arquivo=os.path.join(os.path.dirname(CONFIG), "objetivos.json"))
+        self._obj_pendente = None          # (objetivo tirado da fala, quando): o narrador diz depois dela
         self.sala = Sala(self)             # o PS5 direto da Sala 3D (video e som pela rede)
         self.jan.sala = self.sala
         self.abafador = Abafador(cfg, self.narr, self._exe_do_som)
@@ -82,6 +93,8 @@ class Nucleo:
             except Exception as e:
                 log("Escuta da voz original indisponível:", repr(e), tipo="aviso")
         self.dic = Dicionario()
+        from .placas import Placas
+        self.placas = Placas(cfg, self.dic)     # placas da rua em ingles (27/12)
         self.visao = Visao() if cfg.get("visao", True) else None
         self.perfil = None
         self.elenco = None
@@ -180,7 +193,7 @@ class Nucleo:
             "video": self.video.rect,
             "legenda_lida": self.legenda_frac if self._modo_legenda() else None,
             "motor": self.estado_motor(),
-            "config": {k: cfg.get(k) for k in ("volume", "velocidade", "motor", "visao", "escuta", "auto_regiao",
+            "config": {k: cfg.get(k) for k in ("volume", "velocidade", "motor", "sotaque_espanhol", "pc_livre", "visao", "escuta", "auto_regiao",
                                                 "jogo_fixo", "interromper_ao_avancar", "acelerar_se_atrasado",
                                                 "fonte", "fonte_hwnd", "fonte_monitor", "voz_unica",
                                                 "abafar_jogo", "abafar_nivel")},
@@ -198,6 +211,11 @@ class Nucleo:
     def pedir(self, fn):
         with self.trava:
             self.pedidos.append(fn)
+
+    def marcar_erro(self):
+        """F9: guarda as ultimas falas (som, legenda e o que o OCR leu) para conferir depois."""
+        if self.suspeitas:
+            self.suspeitas.marcar()
 
     def salvar_config(self):
         gravar_json(CONFIG, self.cfg)
@@ -324,6 +342,51 @@ class Nucleo:
         self.nome_pagina = ""
         self.avisar_estado()
 
+    def _quem_responde(self, dono, agora):
+        """De quem e a linha cinza sem nome embaixo da fala do `dono`: da outra pessoa da conversa, se falou nos
+        ultimos 8 s ("Garçonete: Ei." / "Lucia: Não vou a lugar nenhum" / "Mas moça..."); senao, ninguem
+        conhecido (radio da policia). (27/12)"""
+        d = self._nome_canonico(dono) if dono else ""
+        ant = getattr(self, "_cinza_quem", None)           # (dono, quem, instante): a mesma conversa continua
+        if ant and ant[0] == d and agora - ant[2] <= 8:
+            quem = ant[1]
+        else:
+            quem = next((n for n, t, _ in reversed(getattr(self, "_nomes_hist", ()))
+                         if n and n != d and agora - t <= 8), "Pessoa desconhecida")
+        self._cinza_quem = (d, quem, agora)
+        return quem
+
+    def _mesmo_dono(self, nome, texto, agora):
+        """A mesma frase acabou de ser lida com um nome conhecido: um nome estragado nao toma o lugar dele ("Cal: Donnie,
+        você tá aí?" e, 0,2 s depois, "BORN Tc", do cenario, que virava "Bronte"). (27/12)"""
+        conhecidos = {normalizar(n) for n in (self.perfil.personagens if self.perfil else {})}
+        ant, tx = getattr(self, "_dono_lido", None), normalizar(texto)
+        if normalizar(nome) in conhecidos:
+            self._dono_lido = (nome, tx, agora)
+            return nome
+        if ant and agora - ant[2] <= 1.5 and len(tx) >= 6 and semelhanca(tx, ant[1]) >= 0.85:
+            diag.ev("nome_corrigido", lido=nome, virou=ant[0], regra="mesma frase")
+            return ant[0]
+        return nome
+
+    def _nome_e_sobrenome(self, b, conhecidos):
+        """A legenda ora poe "Stefanie Gates", ora so "Stefanie": eram duas fichas, e a voz trocava no meio da
+        conversa (27/12). Fica a do primeiro nome; se so a completa existe, ela. Cargo nao e nome de gente:
+        "Policial Daniels" nao e o "Policial"."""
+        from .identidade import _NEUTRAS, nome_valido, nomes_proprios
+        ps = b.split()
+        p0 = normalizar(ps[0]) if ps else ""
+        if (not 1 <= len(ps) <= 3 or len(p0) < 4 or ps[0].lower() in _PAPEIS or p0 in _NEUTRAS
+                or not (p0 in nomes_proprios() or nome_valido(p0)) or not all(x[:1].isupper() for x in ps)):
+            return ""
+        if len(ps) >= 2:
+            return conhecidos.get(p0, "")
+        if p0 in conhecidos:
+            return ""
+        completos = [v for v in conhecidos.values() if 2 <= len(v.split()) <= 3 and normalizar(v.split()[0]) == p0
+                     and all(x[:1].isupper() and x.isalpha() for x in v.split())]
+        return completos[0] if len(completos) == 1 else ""
+
     def _nome_canonico(self, bruto):
         """Nome lido (com erro de OCR) -> nome de personagem ja conhecido, se for parecido."""
         b = re.sub(r"[^\wÀ-ÿ' .\-]", "", bruto or "").strip(" .-")
@@ -333,6 +396,7 @@ class Nucleo:
             b = b.title()
         from .tela import _FREQ, _VERBOS_OBJETIVO
         b = consertar_palavras_do_nome(b, _FREQ)
+        b = self._consertar_estragado(b)
         ps = re.split(r"[\s.]+", b)
         if len(ps) >= 2 and ps[0].lower() in _VERBOS_OBJETIVO:
             return ""                      # "Fale.com o": objetivo da missao lido como nome (23/11)
@@ -346,6 +410,9 @@ class Nucleo:
             return f"{m_num.group(1).strip()} {m_num.group(2)}"
         conhecidos = {normalizar(n): n for n in (self.perfil.personagens if self.perfil else {})}
         n = normalizar(b)
+        junto = self._nome_e_sobrenome(b, conhecidos)
+        if junto:
+            return junto
         # so o fim do nome de quem falou ha pouco ("Final" = "Capítulo Final", 24/11: ficha e voz novas)
         if " " not in b and len(n) >= 5 and b[:1].isupper():
             from .identidade import nome_valido
@@ -371,9 +438,15 @@ class Nucleo:
         if n in conhecidos and (n in lista_nomes or len(n) < 4 or protegido):
             return conhecidos[n]
         if n in conhecidos:
+            # personagem salvo com o nome estragado ("Vieki", "Wcki"), parecido com quem fala muito
+            # ("Vicki"): e ela (29/11: as falas da Vicki sairam com voz de homem)
+            dono = self._dono_parecido(n, conhecidos)
+            if dono and self._pode_ser_o_mesmo(b, dono):
+                diag.ev("nome_corrigido", lido=b, virou=dono, regra="salvo estragado")
+                return dono
             # personagem que ficou salvo com o nome estragado ("Allhur"): se parece muito com um
             # nome proprio da lista, usa o certo daqui pra frente
-            lista = [x for x in lista_nomes if len(x) >= 3 and x[:1] == n[:1] and abs(len(x) - len(n)) <= 1]
+            lista =[x for x in lista_nomes if len(x) >= 3 and x[:1] == n[:1] and abs(len(x) - len(n)) <= 1]
             perto = sorted(((difflib.SequenceMatcher(None, n, x).ratio(), x) for x in lista), reverse=True)
             if perto and perto[0][0] >= 0.66 and (len(perto) == 1 or perto[0][0] - perto[1][0] >= 0.1):
                 return perto[0][1].title()
@@ -422,6 +495,10 @@ class Nucleo:
         if len(rabo) == 1 and self._pode_ser_o_mesmo(b if not lixo else conhecidos[rabo[0]], conhecidos[rabo[0]]):
             diag.ev("nome_corrigido", lido=b, virou=conhecidos[rabo[0]])
             return conhecidos[rabo[0]]
+        dono = self._dono_parecido(n, conhecidos)
+        if dono and self._pode_ser_o_mesmo(b, dono):
+            diag.ev("nome_corrigido", lido=b, virou=dono)    # "Wcki" (1a letra errada e o "i" comido)
+            return dono
         if len(n) >= 4:
             from .identidade import nomes_proprios
             lista = [x for x in nomes_proprios() if len(x) >= 3]
@@ -438,6 +515,54 @@ class Nucleo:
                 diag.ev("nome_corrigido", lido=b, virou=certo)
                 return certo
         return b
+
+    def _consertar_estragado(self, b):
+        """ "Xésoas locais" -> "Pessoas locais", "Preêidiária" -> "Presidiária" (02/12), pelas palavras
+        dos personagens que ja falaram e do dicionario. Guardado por nome: o OCR repete o mesmo erro."""
+        from .tela import _FREQ
+        pers = (self.perfil.personagens if self.perfil else {}) or {}
+        if len(_FREQ) < 1000:          # sem dicionario toda palavra pareceria estragada
+            return b
+        cache = getattr(self, "_estragado_cache", None)
+        if cache is None or cache[0] != len(pers):
+            cache = self._estragado_cache = (len(pers), {})
+        if b not in cache[1]:
+            certo = b
+            try:
+                certo = consertar_nome_estragado(b, _FREQ, {k: (v or {}).get("falas", 0) for k, v in pers.items()})
+            except Exception as e:
+                log(f"consertar nome '{b}': {e}")
+            if certo != b:
+                diag.ev("nome_corrigido", lido=b, virou=certo, regra="palavra estragada")
+            cache[1][b] = certo
+        return cache[1][b]
+
+    def _dono_parecido(self, n, conhecidos):
+        """Nome que nao existe ("vieki", "wcki") -> o personagem ja conhecido, de tamanho quase igual e
+        bem parecido, que falou MUITO mais que ele ("Vicki", 144 falas x 11). Um so candidato."""
+        from .identidade import nome_valido
+        from .tela import _FREQ
+
+        def palavra(x):           # cargo/palavra do portugues ("Taxista" x "Turista"): pessoas diferentes
+            return _FREQ.get(x.lower(), 0) >= 50 or _FREQ.get(normalizar(x), 0) >= 50
+        if len(n) < 4 or nome_valido(n) or palavra(n):
+            return None
+        pers = (self.perfil.personagens if self.perfil else {}) or {}
+        falas_n = (pers.get(conhecidos.get(n)) or {}).get("falas", 0) if n in conhecidos else 0
+        cands = []
+        for k, v in conhecidos.items():
+            # (so nome de uma palavra: "Motoristas"/"Pessoas locais" sao grupos, nao erro de OCR)
+            if k == n or len(k) < 4 or abs(len(k) - len(n)) > 1 or " " in v.strip() or k.endswith("s") != n.endswith("s"):
+                continue
+            if (pers.get(v) or {}).get("falas", 0) < max(5, 4 * falas_n) or (palavra(v) and not nome_valido(k)):
+                continue
+            r = difflib.SequenceMatcher(None, k, n).ratio()
+            if r >= 0.66:
+                cands.append((r, v))
+        cands.sort(reverse=True)
+        if len(cands) == 1 or (len(cands) > 1 and cands[0][0] - cands[1][0] >= 0.15):
+            return cands[0][1]
+        return None
 
     @staticmethod
     def _pode_ser_o_mesmo(lido, cand):
@@ -540,6 +665,8 @@ class Nucleo:
                 exe = psutil.Process(pid).name().lower()
             except Exception:
                 exe = ""
+            if tirando_print(exe, win32gui.GetWindowText(h)):
+                return             # print da tela (Win+Shift+S): o video continua o mesmo por baixo
             navegadores = NAVEGADORES
             bloquear = exe in [p.lower() for p in self.cfg.get("ignorar_processos", [])] and exe not in navegadores
             bloquear = bloquear or exe.startswith("instalar voz universal")    # o proprio instalador
@@ -676,14 +803,45 @@ class Nucleo:
         # so a faixa da legenda (embaixo, no centro): o meio do bloco abaixo de "legenda_altura_min"
         # da altura do video. Texto mais acima (placas, HUD, menus) nao e lido
         y_min = (vy0 + float(self.cfg.get("legenda_altura_min", 0.62)) * (vy1 - vy0) - topo) * esc
-        bloco = achar_legenda(img, dic=self.dic, motivos=motivos, textos_tela=textos_tela, y_min=y_min)
+        letreiros = []
+        bloco = achar_legenda(img, dic=self.dic, motivos=motivos, textos_tela=textos_tela, y_min=y_min,
+                              letreiros=letreiros)
+        if (self._leitura_ruim(bloco) and self._perfil_com_nomes()
+                and time.time() >= getattr(self, "_resgate_depois", 0)):
+            salvo, tentou = resgatar_legenda(img, y_min, self.dic)
+            if salvo:
+                bloco = salvo
+                diag.ev("resgate", texto=" ".join(l[0] for l in bloco)[:80])
+            elif tentou:
+                self._resgate_depois = time.time() + 0.25      # letra do cenario: nao gasta OCR toda hora
+        if bloco:
+            inteiro = completar_legenda(img, bloco, y_min, self.dic, self._perfil_com_nomes())
+            if inteiro:
+                diag.ev("completou", antes=" ".join(l[0] for l in bloco)[:80],
+                        texto=" ".join(l[0] for l in inteiro)[:120])
+                bloco = inteiro
+        if self.cfg.get("ler_letreiros", True):
+            self._ver_letreiro(letreiros, bool(bloco), time.time())
         if textos_tela and self.cfg.get("ler_texto_tela", False):
             # mensagem no celular / carta na cena: a legenda vem primeiro, o texto e lido depois
             b = max(textos_tela, key=lambda k: sum(len(l[0]) for l in k))
             bx0, bx1 = vx0 + min(l[1] for l in b) / esc, vx0 + max(l[3] for l in b) / esc
             self._ver_texto_tela(sct, area, (vx0, vy0, vx1, vy1), (bx0, bx1))
+        if bloco and self.perfil:
+            bloco = em_ordem(bloco)
+            com = nome_minusculo(bloco[0][0], self.perfil.personagens)
+            if com != bloco[0][0]:
+                bloco = [(com,) + tuple(bloco[0][1:])] + list(bloco[1:])
         alt_txt = None
+        if bloco and self._texto_de_pagina(" ".join(l[0] for l in bloco), time.time()):
+            self._nao_li("texto de uma pagina, nao e legenda")
+            return "", ""
+        if bloco and self._faltam_palavras(tem_buraco(bloco), time.time()):
+            self._pulou_buraco = True
+            return None, None              # leitura sem as palavras do meio: espera a proxima
+        cinzas = []
         if bloco:
+            bloco, cinzas = separar_cinza(img, bloco)       # outra pessoa, sem nome, embaixo
             bloco, alt_txt = self._segunda_leitura(img, bloco)
         ms = (time.time() - t_ini) * 1000
         self.stats["ticks"] += 1
@@ -697,6 +855,12 @@ class Nucleo:
         x1, y1 = max(l[3] for l in bloco), max(l[4] for l in bloco)
         self.legenda_frac = [(vx0 + x0 / esc) / w, (topo + y0 / esc) / h, (vx0 + x1 / esc) / w, (topo + y1 / esc) / h]
         self._quadro = (img, (x0, y0, x1, y1))
+        # "Lucia: Lucia." (ela se apresentando): o nome lido DUAS vezes e fala, nao o rotulo repetido
+        # ("Lucia: Lucia tá bom." perdia o "Lucia", 27/12)
+        m_ap = re.match(r"^\W{0,3}([A-ZÀ-Ý][\wÀ-ÿ]+)\s*:\s*([A-ZÀ-Ý][\wÀ-ÿ]+)(?=[\s.,!?…]|$)(?!\s*:)",
+                        " ".join(l[0] for l in bloco))
+        if m_ap and normalizar(m_ap.group(1)) == normalizar(m_ap.group(2)):
+            self._disse_o_nome = (normalizar(m_ap.group(2)), time.time())
         nome, corpo = separar_nome(bloco)          # "Swanson: A Abigail disse..." -> Swanson
         falantes = self._separar_por_cor(separar_falantes(bloco), bloco, img_cor, esc)
         if len(falantes) >= 2:
@@ -707,7 +871,13 @@ class Nucleo:
             corpo = [(ult, 0, 0, 1, 1)]
             self._empilhadas = [(n, self.dic.consertar(limpar(t)) if self.dic.ok else limpar(t))
                                 for n, t in falantes[:-1]]
-        elif self._nome_cor_unico:
+        if cinzas:
+            t_c = limpar(" ".join(l[0] for l in em_ordem(cinzas)))
+            t_c = self.dic.consertar(t_c) if self.dic.ok else t_c
+            self._cinza_n = normalizar(t_c)
+            self._empilhadas = list(self._empilhadas) + [
+                (self._quem_responde(falantes[-1][0] if falantes else nome, time.time()), t_c)]
+        if len(falantes) < 2 and self._nome_cor_unico:
             nome = self._nome_cor_unico          # sozinha, mas com a cor de alguem ja separado pela cor
         if nome and nome.split()[0].lower() in _PAPEIS:
             # "Pessoa desconhéçida" (OCR) virava outra pessoa, com outra voz (20/11 09:37)
@@ -802,20 +972,24 @@ class Nucleo:
             # fica a versao com mais palavras de verdade, se for a MESMA frase (15/11: na cena do
             # espelho, 17 de 22 leituras perfeitas contra 1; em 120 recortes variados, 18 melhores e 0 piores)
             try:
-                s_txt, c_txt = alt_txt if isinstance(alt_txt, tuple) else (alt_txt, None)
+                s_txt, c_txt, b_txt = (tuple(alt_txt) + (None, None))[:3] if isinstance(alt_txt, tuple) else (alt_txt, None, None)
                 def sem_nome(t):
                     if not t:
                         return ""
+                    t = nome_minusculo(t, self.perfil.personagens if self.perfil else ())
                     _, c = separar_nome([(t, 0, 0, 1, 1)])
                     return limpar(" ".join(l[0] for l in c))
-                s_txt, c_txt = sem_nome(s_txt), sem_nome(c_txt)
+                s_txt, c_txt, b_txt = sem_nome(s_txt), sem_nome(c_txt), sem_nome(b_txt)
                 cands = [self.dic.fundir(texto, s_txt) if s_txt else texto]
-                if c_txt:
-                    cands += [self.dic.fundir(texto, c_txt), c_txt]
+                for x in (c_txt, b_txt):
+                    if x:
+                        cands += [self.dic.fundir(texto, x), x]
                 base = normalizar(texto)
                 cands = [x for x in cands if semelhanca(normalizar(x), base) >= 0.6] or cands[:1]
                 from .leitor import Leitor
-                texto = max(cands, key=Leitor._nota)
+                if texto not in cands:
+                    cands.append(texto)
+                texto = max(sem_pedacos(cands, (texto, s_txt, c_txt, b_txt), Leitor._conhecida), key=Leitor._nota)
             except Exception as e:
                 diag.ev("fusao_erro", erro=repr(e)[:120])
         if self.dic.ok and texto:
@@ -836,9 +1010,35 @@ class Nucleo:
                   and p_t[1][:1].isupper()):
                 diag.ev("nome_tirado_da_fala", lido=p_t[0], quem=nome)
                 texto = texto.split(None, 1)[1]
+        if texto and aviso_do_jogo(texto, nome):
+            if nome:
+                diag.ev("nome_descartado", nome=nome, texto=texto[:40], regra="aviso do jogo")
+            return texto, ""
+        rot, resto = rotulo_sem_dois_pontos(texto, self.dic.conhece if self.dic.ok else (lambda p: False),
+                                            self.perfil.personagens if self.perfil else ())
+        if rot:
+            # com papel ("Policial magenta"), quem fala ja se sabe pela cor: so tira o rotulo da fala.
+            # Nome proprio com "Pessoa local" escrito na frente (era falado pela Lucia) nao e dela
+            if not nome or (nome.split()[0].lower() not in _PAPEIS and rot not in ("Pessoa", "Pessoas")):
+                nome = self._completar_rotulo(rot)
+            diag.ev("nome_tirado_da_fala", lido=rot, quem=nome, regra="sem dois-pontos")
+            texto = resto
+        if nome and normalizar(texto) in ("ok", "oi") and texto[-1:] in FIM:
+            return texto, nome             # "Pessoa desconhecida: Ok...": curta, mas e fala (26/12)
+        if nome and self._sim_curto(nome, texto):
+            return texto, nome             # "Lucia: Tá...": 2 letras, mas e fala (27/12)
         if not texto or (len(texto.split()) < 2 and (texto[-1:] not in FIM or len(re.findall(r"[^\W\d_]", texto)) < 3)):
             return "", nome
         return texto, nome
+
+    def _completar_rotulo(self, rot):
+        """ "Pessoa" / "Pessoas" (o OCR perdeu a 2a palavra): quem falou assim por ultimo, ou um da lista."""
+        if rot not in ("Pessoa", "Pessoas"):
+            return rot
+        ant = [n for n, _, _ in reversed(getattr(self, "_nomes_hist", ()))]
+        conhecidos = ant + list((self.perfil.personagens if self.perfil else {}) or {})
+        return next((n for n in conhecidos if n.startswith(rot + " ")),
+                    "Pessoas locais" if rot == "Pessoas" else "Pessoa desconhecida")
 
     def _ver_texto_tela(self, sct, area, video, faixa_x):
         """Texto escrito na cena (mensagem no celular, carta) visto na parte de baixo do video. O
@@ -915,6 +1115,70 @@ class Nucleo:
         diag.ev("fala_texto_tela", texto=texto[:80])
         self.narr.falar(texto, "narrador", quem="", categoria="tela", nova=True, visto=agora)
 
+    @staticmethod
+    def _mesmo_letreiro(a, b):
+        """ "NA HORA" e "DIÁHEIR O NA HORA" sao pedacos/erros de "DINHEIRO NA HORA"."""
+        a, b = sorted((normalizar(a), normalizar(b)), key=len)
+        return len(a) >= 4 and (a in b or semelhanca(a, b) >= 0.7)
+
+    def _ver_letreiro(self, lidos, com_legenda, agora):
+        """Letreiro da cena entre colchetes ("[DINHEIRO NA HORA]"): o narrador le, UMA vez, quando ele fica
+        na tela, com ou sem a fala de alguem junto (a fala entra antes, com menos leituras). Placa da rua ("FRUIT APPLIANCES")
+        as vezes parece ter colchete: so vale se ele aparece em quase todas as leituras. (27/12)"""
+        # "CAPÍTULO 1": o OCR le o 1 como "l" e saia so "Capítulo." (27/12)
+        lidos = [(re.sub(r"^C\S{1,2}P[IÍ]TULO\s*(\d{1,2}|[lI|])\W*$",
+                         lambda m: "CAPÍTULO " + (m.group(1) if m.group(1).isdigit() else "1"), t), col) for t, col in lidos]
+        hist = self._letreiros = [x for x in getattr(self, "_letreiros", []) if agora - x[0] <= 3.0]
+        ditos = self._letreiros_ditos = [d for d in getattr(self, "_letreiros_ditos", []) if agora - d[1] <= 5.0]
+        for t, col in lidos:
+            ja = next((d for d in ditos if self._mesmo_letreiro(t, d[0])), None)
+            if ja:
+                ja[1] = agora                                  # continua na tela: ja foi lido
+            else:
+                hist.append((agora, t, col))
+        if not lidos:
+            return
+        for t, _ in lidos:
+            if normalizar(t) == "capitulo":
+                continue                                       # sem o numero nao diz nada
+            iguais = [x for x in hist if self._mesmo_letreiro(x[1], t)]
+            if (len(iguais) < 5 or agora - iguais[0][0] < 0.6 or sum(x[2] for x in iguais) < 0.7 * len(iguais)
+                    or any(self._mesmo_letreiro(t, d[0]) for d in ditos)):
+                continue
+            # a leitura mais comprida em que toda palavra existe; pedaco ("NA HORA") espera a inteira
+            maior = max(len(x[1].split()) for x in iguais)
+            boas = collections.Counter(x[1] for x in iguais if self._letreiro_limpo(x[1]))
+            certo = max(boas, key=lambda k: (len(k.split()), boas[k]), default="")
+            if not certo and agora - iguais[0][0] >= 1.5:
+                # nome proprio ou palavra fora do dicionario: vale a leitura que se repetiu
+                t_m, vezes = collections.Counter(x[1] for x in iguais).most_common(1)[0]
+                certo = t_m if vezes >= 5 and vezes >= 0.5 * len(iguais) else ""
+            if not certo or (len(certo.split()) < maior and agora - iguais[0][0] < 2.0):
+                continue
+            ditos.append([certo, agora])
+            self._letreiros = [x for x in hist if x not in iguais]
+            self._recomeco_do_jogo(certo)
+            diag.ev("letreiro", texto=certo)
+            self.narr.falar(certo.capitalize() + ".", "narrador", quem="", categoria="narrador", nova=True,
+                            visto=iguais[0][0])
+            return
+
+    def _letreiro_limpo(self, t):
+        return not self.dic.ok or all(self.dic.conhece(p) for p in re.findall(r"[^\W\d_]+", t.lower()))
+
+    def _faltam_palavras(self, buraco, agora):
+        """Joga fora a leitura com buraco no meio, por ate 0,7 s: se nao vier nenhuma inteira, vale a que tem."""
+        if not buraco:
+            self._buraco = None
+            return False
+        ini, ult = getattr(self, "_buraco", None) or (agora, agora)
+        if agora - ult > 1.5:
+            ini = agora
+        self._buraco = (ini, agora)
+        if agora - ini == 0:
+            diag.ev("leitura_com_buraco")
+        return agora - ini <= 0.7
+
     def _segunda_leitura(self, img, bloco):
         """Le de novo so o recorte da legenda, com o texto claro em preto sobre branco (sem o fundo
         do video) e margem larga dos lados (o OCR perdia a 1a letra: "osso" por "Nosso").
@@ -932,12 +1196,24 @@ class Nucleo:
             mx, my = int(2 * alt_lin), int(0.5 * alt_lin)
             recorte = img.crop((max(0, int(x0) - mx), max(0, int(y0) - my),
                                 min(img.width, int(x1) + mx), min(img.height, int(y1) + my)))
-            rec = suavizar(recorte)
-            alt_l = em_ordem([l for l in ocr_linhas(rec) if len(l[0].strip()) >= 2])
+            quer_branco = self.dic.ok and self.dic.desconhecidas(limpar(" ".join(l[0] for l in bloco))) > 0
+            fazer = [suavizar, isolar_contorno] + ([so_branco] if quer_branco else [])
+            ler = lambda f: [l for l in ocr_linhas(f(recorte)) if len(l[0].strip()) >= 2]
+            if self.cfg.get("pc_livre"):
+                # PC livre: as releituras ao mesmo tempo (31 ms em vez de 73, resultado identico, 27/12)
+                if getattr(self, "_leitores", None) is None:
+                    from concurrent.futures import ThreadPoolExecutor
+                    self._leitores = ThreadPoolExecutor(3, thread_name_prefix="ocr")
+                lidos = list(self._leitores.map(ler, fazer))
+            else:
+                lidos = [ler(f) for f in fazer]
+            alt_l = em_ordem(lidos[0])
             alt_txt = limpar(" ".join(l[0] for l in alt_l))
             # 3a leitura: so o branco COM contorno escuro (tira a luz do cenario atras da legenda)
-            cont_txt = limpar(" ".join(l[0] for l in em_ordem(
-                [l for l in ocr_linhas(isolar_contorno(recorte)) if len(l[0].strip()) >= 2])))
+            cont_txt = limpar(" ".join(l[0] for l in em_ordem(lidos[1])))
+            # 4a leitura: so o branco puro (legenda sem fundo em cima da agua, 29/11). So quando a leitura
+            # normal tem palavra que nao existe: em cena limpa nao gasta mais um OCR
+            branco_txt = limpar(" ".join(l[0] for l in em_ordem(lidos[2]))) if quer_branco else ""
             novo = list(bloco)
             if alt_l and len(bloco) >= 2:
                 def tem_par(l):
@@ -948,10 +1224,11 @@ class Nucleo:
                 # so tira linha curta (1-2 palavras) e so se a 2a leitura achou a legenda de verdade
                 # (legenda amarela some na 2a leitura: ai nao tira nada)
                 if any(pares):
-                    novo = [l for l, ok in zip(bloco, pares) if ok or len(l[0].split()) > 2]
+                    novo = [l for l, ok in zip(bloco, pares) if ok or len(l[0].split()) > 2
+                            or re.match(r"^[A-ZÀ-Ý][a-zà-ÿ]{2,}: [A-ZÀ-Ý][\wÀ-ÿ]*[.!?…]+$", l[0].strip())]   # "Isabelle: Ok."
                     if len(novo) < len(bloco):
                         diag.ev("linha_nao_legenda", tiradas=[l[0][:30] for l in bloco if l not in novo])
-            res = (novo or list(bloco), (alt_txt or None, cont_txt or None))
+            res = (novo or list(bloco), (alt_txt or None, cont_txt or None, branco_txt or None))
         except Exception as e:
             diag.ev("segunda_leitura_erro", erro=repr(e)[:120])
             res = (bloco, None)
@@ -982,6 +1259,92 @@ class Nucleo:
         pers = (self.perfil.personagens if getattr(self, "perfil", None) else {}) or {}
         return (sum(1 for f in pers.values() if f.get("falas", 0) >= 3 and not f.get("anonimo")) >= 5
                 or self._video_com_nomes())
+
+    def _texto_de_pagina(self, texto, agora):
+        """Pagina comum no navegador (rolar parece video): o Colab foi lido em voz alta e atrasou a legenda
+        seguinte em 7 s. Legenda sem nome nunca passou de 170 letras em 5.900 leituras. Fora do YouTube, os
+        pedacos curtos da mesma pagina tambem nao sao lidos, por 15 s. (27/12)"""
+        if self.na_sala() or (getattr(self, "exe_frente", "") or "").lower() not in NAVEGADORES:
+            return False
+        titulo = getattr(self, "titulo_frente", "") or ""
+        if len(texto) > 200 and not re.match(r"^\W{0,3}[A-ZÀ-Ý][^:.!?]{1,30}:\s", texto):
+            self._pagina_comum = (titulo, agora)
+            return True
+        p = getattr(self, "_pagina_comum", None)
+        return bool(p and p[0] == titulo and agora - p[1] <= 15 and "youtube" not in titulo.lower())
+
+    def _sim_curto(self, nome, texto):
+        """Fala de uma palavra de 2 letras, inteira e de gente conhecida: "Tá...", "Ok.", "Oi!", "Ah!". O resto
+        com menos de 3 letras continua sendo lixo do OCR."""
+        m = re.match(r"^\W{0,2}([^\W\d_]{2})\s?(?:[.!?…]+)[\"'”]?$", texto or "")
+        conhecidos = (self.perfil.personagens if getattr(self, "perfil", None) else {}) or {}
+        return bool(m and m.group(1).lower() in ("tá", "ok", "oi", "ah", "eu", "eh", "ei", "ué", "vá", "já", "lá", "aí", "ai", "né")
+                    and (nome in conhecidos or self._nome_canonico(nome) in conhecidos))
+
+    def _disse_nome(self, fala, agora):
+        """A pessoa DIZ o proprio nome ("Lucia: Lucia tá bom."): a tela mostrou o nome duas vezes, com ":"."""
+        dn = getattr(self, "_disse_o_nome", None)
+        return bool(dn and agora - dn[1] <= 3 and normalizar((fala.split() or [""])[0]) == dn[0])
+
+    def _leitura_ruim(self, bloco):
+        """Nada lido, ou uma linha curta sem "Nome:" e com palavra que nao existe ("PoliciàlhWilsonaAnda!",
+        "Atida!"): vale tentar o resgate da legenda. (27/12)"""
+        if not bloco:
+            return True
+        t = " ".join(l[0] for l in bloco)
+        return len(bloco) == 1 and len(t) <= 40 and ":" not in t and self.dic.ok and self.dic.desconhecidas(t) > 0
+
+    def _guardar_objetivo(self, resto, agora):
+        """Objetivo que estava colado na fala de alguem: guarda a 1a leitura certa para o narrador."""
+        from .leitor import Leitor
+        resto = resto.strip(" .,;:'\"’“”-!")
+        if (getattr(self, "_obj_pendente", None) is None and len(resto.split()) >= 2
+                and all(Leitor._conhecida(p) for p in re.findall(r"[^\W\d_]+", resto))):
+            self._obj_pendente = (resto + ".", agora)
+
+    def _dizer_objetivo_guardado(self, agora):
+        p = getattr(self, "_obj_pendente", None)
+        if p and agora - p[1] >= 1.2:          # a fala em que ele estava colado ja foi para a voz
+            self._obj_pendente = None
+            if not self._sem_nome.repetida(p[0], agora):
+                self._falar_objetivo(p[0], False, p[1])
+
+    def _objetivo_mais_lido(self, fala):
+        """O objetivo tem UMA frase: vale a leitura que mais se repetiu, ate o ponto. Juntando as leituras saia
+        "Dirija até a do Cal casa do cal casa." ("casa" lida de novo, solta, no fim; 27/12)."""
+        lt = getattr(self, "leitor", None)
+        if not lt or not fala.split():
+            return fala
+        lidas = list(getattr(lt, "recentes_raw", ()))
+        t_fim, votos = (lidas[-1][0] if lidas else 0), collections.Counter()
+        for t, c in lidas:
+            m = re.match(r"[^.!?]{6,}\.", c or "")
+            if t_fim - t <= 3.0 and m and normalizar(m.group().split()[0]) == normalizar(fala.split()[0]):
+                votos[m.group()] += 1
+        # (so se for a mesma coisa: todas as palavras dela estao na fala)
+        ditas = {normalizar(w) for w in fala.split()}
+        for texto, n in votos.most_common(3):
+            if n >= 2 and all(normalizar(w) in ditas for w in texto.split()):
+                return texto
+        return fala
+
+    def _falar_objetivo(self, fala, nova, visto):
+        """Objetivo da missao ("Vá com o policial penal."): na voz do narrador, uma vez (o _sem_nome ja
+        barrou o repetido). Leitura estragada nao e dita, e a proxima, certa, ainda pode ser. (27/12)"""
+        from .leitor import Leitor
+        fala = self._objetivo_mais_lido(fala)
+        limpa = fala.strip(" .,;:'\"’“”-")
+        if (not self.cfg.get("ler_objetivos", True) or len(limpa.split()) < 2
+                or not all(Leitor._conhecida(p) or p[:1].isupper() for p in re.findall(r"[^\W\d_]{3,}", limpa))):
+            diag.ev("descartei", motivo="objetivo do jogo", texto=fala[:60])
+            if self._sem_nome.ditas:
+                self._sem_nome.ditas.pop()
+            return
+        limpa = limpa[:1].upper() + limpa[1:] + "."
+        diag.ev("objetivo", texto=limpa)
+        if getattr(self, "_objetivos", None) is not None:
+            self._objetivos.dito(limpa, time.time())
+        self.narr.falar(limpa, "narrador", quem="", categoria="narrador", nova=nova, visto=visto)
 
     def _lixo_sem_nome(self, fala):
         """Legenda sem nome, num video com nomes, com metade das palavras inexistentes: objetivo lido
@@ -1058,7 +1421,8 @@ class Nucleo:
             return False
         t = re.sub(r"^\(\d+\)\s*", "", getattr(self, "titulo_frente", "") or "").strip()
         t = re.sub(r"\s+-\s+(Google Chrome|Microsoft.? Edge|Mozilla Firefox|Opera|Brave)$", "", t)
-        return t in ("YouTube", "Inscrições - YouTube", "Assinaturas - YouTube", "Histórico - YouTube")
+        # a pagina "Conferir falas" (nucleo/suspeitas.py) mostra as legendas: eram lidas e faladas de novo
+        return t in ("Conferir falas", "YouTube", "Inscrições - YouTube", "Assinaturas - YouTube", "Histórico - YouTube")
 
     def _nao_li(self, motivo):
         """Registra POR QUE nao leu a legenda (so quando o motivo muda): sem isso, "0 leituras"
@@ -1086,6 +1450,25 @@ class Nucleo:
         except Exception:
             return True
 
+    def _cor_sem_nome(self, falantes, bloco, img_cor, esc):
+        """O OCR leu ":" como "." ("Pessoa desconhecida. Ah, é? Como assim?"): a linha chega sem nome aqui (ele so e
+        achado depois) e a cor nao era guardada; a fala do Jason saia em voz de figurante (28/12)."""
+        from .tela import cor_do_nome
+        if len(falantes or ()) != 1 or falantes[0][0] or not bloco:
+            return
+        padrao = r"^\W{0,3}([Pp]essoas?\s\W?[^\W\d_]{2,14})\W{0,2}\s+(?=[A-ZÀ-Ý])"
+        m, m_t = re.match(padrao, bloco[0][0]), re.match(padrao, falantes[0][1])
+        if not m or not m_t:
+            return
+        try:
+            h = cor_do_nome(img_cor, bloco[0], esc)
+        except Exception:
+            h = None
+        if h is not None:
+            self._cores_lidas = getattr(self, "_cores_lidas", None) or collections.deque(maxlen=80)
+            nome = _papel_canonico(re.sub(r"\s\W", " ", m.group(1)[:1].upper() + m.group(1)[1:].lower()))
+            self._cores_lidas.append((time.time(), nome, h, falantes[0][1][m_t.end():]))
+
     def _separar_por_cor(self, falantes, bloco, img_cor, esc):
         """Duas legendas EMPILHADAS com o mesmo nome generico ("Pessoa local" rosa + "Pessoa local"
         ciano, GTA 6 20/11) sao pessoas diferentes: o nome vira "Pessoa local (rosa)" / "(ciano)",
@@ -1094,6 +1477,7 @@ class Nucleo:
         -> falantes com os nomes trocados; self._nome_cor_unico = nome trocado se for 1 so."""
         from .tela import cor_do_nome, distancia_cor, nome_da_cor
         self._nome_cor_unico = None
+        self._cor_sem_nome(falantes, bloco, img_cor, esc)
         if not falantes or not any(n and n.split()[0].lower() in _PAPEIS for n, _ in falantes):
             return falantes
         cores = []
@@ -1151,6 +1535,99 @@ class Nucleo:
             if agora - t <= 6 and normalizar(n or "")[:6] == p0 and self._mesmo_texto(fala, tx))
         return votos.most_common(1)[0][0] if votos else None
 
+    # GTA 6, comeco do jogo: Jason e Lucia ainda nao se conhecem e os dois saem como "Pessoa
+    # desconhecida"; so a cor do nome diz quem e (tom medido nos prints do usuario, 26/12)
+    _CORES_INICIO = ((300, "Jason"), (71, "Lucia"))
+
+    def _marcar_nome_visto(self, nome, f):
+        """O nome apareceu ESCRITO na legenda. Com os dois vistos, a regra das cores acaba. Fica na
+        ficha: apagar o Jason ou a Lucia da lista de personagens liga a regra de novo (jogo novo)."""
+        if nome in ("Jason", "Lucia") and f is not None and not f.get("nome_visto"):
+            f["nome_visto"] = True
+            diag.ev("inicio_nome_visto", nome=nome)
+            self.perfil.salvar()
+
+    def _recomeco_do_jogo(self, texto):
+        """"Vice City, dois anos atrás." = o comeco do GTA 6 passando de novo (outro video, ou voltou): os dois ainda
+        nao tem nome na legenda, e a regra das cores volta a valer ate os nomes aparecerem (27/12)."""
+        # (ou uma fala que so existe nessa cena: quem volta o video para depois do titulo nao o ve)
+        if not getattr(self, "elenco", None) or not re.search(
+                r"vicecity.{0,3}doisanosatr|fazendocomocarrodaminhamae|voceeumadoidasabia|roubeipraminhamae"
+                r"|vocenaodissequeeradasuamae|ocarronaoemeunarealeuroubei", normalizar(texto)):
+            return
+        fichas = [f for f in (self.elenco.ficha(n) for _, n in self._CORES_INICIO) if f and f.get("nome_visto")]
+        for f in fichas:
+            f["nome_visto"] = False
+        if fichas:
+            diag.ev("inicio_de_novo", texto=texto[:40])
+            self.perfil.salvar()
+
+    def _voto_da_escuta(self, voz, res, certo):
+        """Pessoa separada pela COR do nome: a voz dela nao troca por uma fala so (a mesma pessoa saia em
+        marcos_2 e livia_m_3, 27/12). -> None se `voz` nao e de uma cor; senao o sexo a usar (o de agora, ou o
+        oposto quando a escuta discordou em 2+ falas e na maioria), e a vaga dela."""
+        from .identidade import _sexo_da_categoria
+        s = next((v for v in list(getattr(self, "_figs", {}).values()) if v.get("voz") == voz), None)
+        if not s:
+            return None
+        atual = _sexo_da_categoria(s["categoria"])
+        if certo:
+            v = s.setdefault("votos", collections.Counter())
+            v[res["sexo"]] += 1
+            outro = "f" if atual == "m" else "m"
+            if v[outro] >= 2 and v[outro] > v[atual]:
+                return outro, s
+        return atual, s
+
+    def _protagonista_pela_cor(self, base, fala, nova, agora):
+        """"Pessoa desconhecida" em lilas = Jason, em amarelo-limao = Lucia, ate os DOIS nomes terem
+        aparecido na legenda (depois disso essas cores sao de figurantes). -> nome ou None."""
+        from .tela import distancia_cor
+        if not re.fullmatch(r"Pessoa desconhecida(?: \([^)]*\))?", base or "") or not self.elenco:
+            return None
+        self._recomeco_do_jogo(fala)
+        if all((self.elenco.ficha(n) or {}).get("nome_visto") for _, n in self._CORES_INICIO):
+            return None
+        ult = getattr(self, "_ini_ult", None)
+        if not nova and ult and ult[0] == base and agora - ult[2] <= 10:
+            self._ini_ult = (base, ult[1], agora)      # mesma legenda: nao troca de voz no meio
+            return ult[1]
+        lidas = [(h, tx) for t, n, h, tx in list(getattr(self, "_cores_lidas", None) or ())
+                 if agora - t <= 6 and (n or "").startswith("Pessoa desconhecida") and self._mesmo_texto(fala, tx)]
+        # "Ok..." cabe dentro de muita frase: se ha leitura IGUAL, so ela vota
+        iguais = [x for x in lidas if normalizar(x[1] or "") == normalizar(fala)]
+        votos = collections.Counter(next((n for c, n in self._CORES_INICIO if distancia_cor(c, h) <= 15), None)
+                                    for h, _ in iguais or lidas)
+        alvo = votos.most_common(1)[0][0] if votos else None
+        if alvo and not self.elenco.banco.do_personagem(alvo):
+            alvo = None                                # sem a voz propria no banco: segue como figurante
+        self._ini_ult = (base, alvo, agora)
+        if alvo:
+            self._ini_quem = (alvo, agora)
+            diag.ev("inicio_pela_cor", quem=alvo, texto=fala[:40])
+        else:
+            diag.ev("inicio_sem_cor", texto=fala[:40], lidas=[h for h, _ in iguais or lidas][:6])
+        return alvo
+
+    def _protagonista_em_cinza(self, quem, agora):
+        """Comeco do GTA 6: a resposta em CINZA vem sem nome e sem cor ("Pessoa desconhecida: Eles tão vindo?" /
+        "Aguenta firme."). E sempre o OUTRO, e nao quem dos dois falou por ultimo, tambem embaixo de um terceiro:
+        Lucia "Vai se foder." / Policial / "Ah, merda." e o Jason (o usuario confirmou) / Policial / "Idiota." e a
+        Lucia. Saiam em voz de figurante (28/12). -> nome ou None."""
+        ult = getattr(self, "_ini_quem", None)
+        if (not re.fullmatch(r"Pessoa desconhecida(?: \([^)]*\))?", quem or "") or not self.elenco or not ult
+                or agora - ult[1] > 15
+                or all((self.elenco.ficha(n) or {}).get("nome_visto") for _, n in self._CORES_INICIO)):
+            return None
+        dono = (getattr(self, "_cinza_quem", None) or ("",))[0]
+        alvo = next(n for _, n in self._CORES_INICIO if n != ult[0])
+        if not self.elenco.banco.do_personagem(alvo):
+            return None
+        if not dono.startswith("Pessoa desconhecida"):
+            self._ini_quem = (alvo, agora)          # a proxima resposta embaixo do Policial e do outro
+        diag.ev("inicio_em_cinza", quem=alvo, dono=dono)
+        return alvo
+
     def _voz_do_figurante(self, base, fala, f, nova, agora):
         """Nome generico ("Pessoa desconhecida", "Pessoa local"): cada COR de nome na cena e uma pessoa, com
         a sua voz (no GTA 6 a Lucia e sempre ciano, o Jason amarelo, e cada figurante tem a sua cor; medido
@@ -1204,7 +1681,10 @@ class Nucleo:
         def ja_dita(fr):
             n, pf = normalizar(fr), palavras(fr)
             try:
-                faladas = list(self.narr.recentes)     # (a thread da voz mexe nela ao mesmo tempo)
+                # (a thread da voz mexe nela ao mesmo tempo). Cada item tem (texto, palavras, instante,
+                # quem, fim) desde 23/11: desempacotar 3 dava "too many values to unpack" e o passo
+                # inteiro caia, perdendo a leitura (740 vezes no log ate 29/11)
+                faladas = [tuple(r[:3]) for r in list(self.narr.recentes)]
             except RuntimeError:
                 faladas = []
             recentes = [(n0, p0, t0) for n0, p0, t0 in ditas] + faladas
@@ -1245,8 +1725,32 @@ class Nucleo:
             v[3] = max(v[1], key=lambda x: (v[1][x], Leitor._nota(x)))
             if sum(v[1].values()) < 2 or v[4]:
                 continue
+            if (n == getattr(self, "_cinza_n", None) and agora - v[0] < 0.6
+                    and (getattr(self, "_ult_fala", None) or ("", "", 0))[2] < v[0] - 0.3):
+                continue                   # a resposta em cinza vem DEPOIS da fala de cima (27/12)
             v[4] = True
+            # a legenda INTEIRA acabou de ser dita e so subiu na tela: "Ah." e "Nada." de "O que? Ah. Nada. Acidente
+            # de barbear." sao curtas demais para o ja_dita e saiam de novo, segurando os outros (27/12)
+            n_v = normalizar(v[3])
+            try:
+                ja = [r[0] for r in list(self.narr.recentes) if agora - r[2] <= 12]
+            except RuntimeError:
+                ja = []
+            if len(n_v) >= 12 and any(semelhanca(n_v, normalizar(x)) >= 0.85 for x in ja if x):
+                continue
             frases = [fr for fr in dividir_frases(v[3]) if len(normalizar(fr)) >= 2 and not ja_dita(fr)]
+            # so o FINAL do que ela acabou de dizer, com a mesma pontuacao, lido quando a legenda some: "Mas moça..."
+            # e depois "moça..." (27/12). "Moça!" em seguida e outra fala
+            fins = [x for x in getattr(self, "_emp_fins", []) if agora - x[2] <= 6]
+            fim_de = lambda a: (a.split(), re.search(r"\W*$", a.strip()).group())
+            antes_f = len(frases)
+            frases = [fr for fr in frases if not any(
+                q == v[2] and len(fr.split()) < len(x.split()) and fim_de(fr)[1] == fim_de(x)[1]
+                and [normalizar(w) for w in fr.split()] == [normalizar(w) for w in x.split()][-len(fr.split()):]
+                for q, x, _ in fins)]
+            if antes_f and not frases:
+                vistas.pop(chave, None)            # esquece o pedaco: "Moça!" (igual sem a pontuacao) ainda pode vir
+            self._emp_fins = fins + [(v[2], fr, agora) for fr in frases]
             for fr in frases:
                 ditas.append((normalizar(fr), palavras(fr), agora))
             if not frases:
@@ -1255,12 +1759,20 @@ class Nucleo:
             if not quem:
                 ant = getattr(self, "_ult_fala", None)
                 quem = ant[0] if ant and ant[0] and agora - ant[2] < 6 else ""
+            if n == getattr(self, "_cinza_n", None):
+                prot = self._protagonista_em_cinza(quem, agora)
+            else:
+                prot = self._protagonista_pela_cor(quem, " ".join(frases), True, agora)
+            if prot:
+                quem = prot
             fig = eh_figurante(quem)
             # por baixo so se quem esta falando agora for OUTRA pessoa (a mesma falaria duas vezes junto)
             fundo = fig and self.narr.ocupado() and quem != getattr(self, "_quem_principal", None)
             diag.ev("legenda_empilhada", quem=quem, texto=" ".join(frases)[:80], figurante=fig, fundo=fundo)
             if quem and self.elenco:
                 f = self.elenco.observar(quem, " ".join(frases))
+                if not prot:
+                    self._marcar_nome_visto(quem, f)
                 f = self._voz_do_figurante(quem, " ".join(frases), f, True, agora)
                 for i, fr in enumerate(frases):
                     self.narr.falar(fr, f["voz"], f.get("tom", 1.0), f.get("vel", 1.0), quem=quem,
@@ -1281,8 +1793,9 @@ class Nucleo:
         # tá..."): 1-3 letras minusculas + ":" no comeco nunca sao fala (eram faladas, GTA 6 18/11).
         # Consoante solta antes de uma Maiuscula tambem e sujeira ("s Não, não, tá de boa.")
         fala = re.sub(r"^\W{0,2}[a-zà-ÿ]{1,3}[.;,'\"]?\s*:\s+(?=\S)", "", fala)      # ("sor.: Me manda", 23/11)
+        fala = re.sub(r"^\W{0,2}[^\W\d_]\s[a-zà-ÿ]{1,2}\s*:\s+(?=\S)", "", fala)       # "I s: Vem com a gente." (27/12)
         fala = re.sub(r"^[bcdfghjklmnpqrstvwxz]\s+(?=[A-ZÀ-Ý])", "", fala)
-        if not self.perfil or not self.perfil.personagens:
+        if not self.perfil or not self.perfil.personagens or self._disse_nome(fala, time.time()):
             return "", fala
         conhecidos = self.perfil.personagens
 
@@ -1495,7 +2008,23 @@ class Nucleo:
             f = self.elenco.ficha(quem) or {}
             res = esc.ouvir(visto, esperar=max(0.0, visto + espera - time.time()))
             certo = res.get("sexo") and res.get("certeza", 0) >= float(self.cfg.get("escuta_certeza", 0.35))
-            if certo and f.get("categoria") and res["sexo"] != _sexo_da_categoria(f["categoria"]):
+            vaga = self._voto_da_escuta(voz, res, certo)
+            if vaga and vaga[0] == _sexo_da_categoria(vaga[1]["categoria"]):
+                if f and f.get("ouvidas", 0) < 6 and voz == f.get("voz"):
+                    self.elenco.ouvir(quem, res)
+                r = (voz, tom, vel, quem, cat)
+                diag.ev("escuta_fala", texto=texto[:60], quem=quem, decisao="a voz da cor", **res)
+            elif vaga:
+                cat_v = categoria_de(vaga[0], "adulto")
+                v2, tom2, vel2 = self.elenco._voz_para(f"{quem} {voz}", cat_v, ocupadas=[
+                    x["voz"] for x in list(self._figs.values())])
+                if v2:
+                    vaga[1].update(voz=v2, tom=tom2, vel=vel2, categoria=cat_v)
+                    r = (v2, tom2, vel2, quem, cat_v)
+                else:
+                    r = (voz, tom, vel, quem, cat)
+                diag.ev("escuta_fala", texto=texto[:60], quem=quem, decisao=f"cor trocou para {v2}", **res)
+            elif certo and f.get("categoria") and res["sexo"] != _sexo_da_categoria(f["categoria"]):
                 cat_v = categoria_de(res["sexo"], "crianca" if res.get("crianca", 0) >= 0.6 else "adulto")
                 nome_v, fv = self.elenco.variante(quem, cat_v, res.get("f0"))
                 r = (fv["voz"], fv.get("tom", 1.0), fv.get("vel", 1.0), nome_v, fv["categoria"])
@@ -1693,7 +2222,7 @@ class Nucleo:
                     cpu_total=psutil.cpu_percent(None), programa_mb=round(p.memory_info().rss / 2 ** 20), privada_mb=round(getattr(p.memory_info(), "private", 0) / 2 ** 20),
                     leituras=st["ticks"], ocr_medio_ms=round(st["ocr_ms"] / max(1, st["ticks"])),
                     leituras_por_s=round(st["ticks"] / max(1, time.time() - st["desde"]), 1),
-                    pedacos=self.cfg.get("xtts_pedacos"), status=self.status, **self._placa_30s())
+                    pedacos=pedacos_voz(self.cfg), pc_livre=bool(self.cfg.get("pc_livre")), status=self.status, **self._placa_30s())
             self.stats = {"ticks": 0, "ocr_ms": 0.0, "desde": time.time()}
         except Exception:
             pass
@@ -1734,10 +2263,15 @@ class Nucleo:
                     self._trocou_jogo()
                 self.area = self.jan.area()
                 self._passo(self.sala.sct if self.na_sala() else sct, t0, ult_procura)
+                self._ver_placas(t0)
                 if self.status == "procurando" and t0 - ult_procura >= 1.2:
                     ult_procura = t0
             except Exception as e:
                 log("Erro no laço:", repr(e), tipo="erro")
+                import traceback
+                diag.ev("erro_laco", erro=repr(e)[:160],
+                        onde=" <- ".join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}"
+                                         for f in reversed(traceback.extract_tb(e.__traceback__)[-4:])))
                 time.sleep(0.5)
             if t0 - ult_motor > 1:
                 # visao/escuta/voz clonada terminam de carregar em segundo plano: atualiza o painel
@@ -1765,6 +2299,14 @@ class Nucleo:
                 self.sala.esperar_quadro(0.25)
             else:
                 time.sleep(max(0.01, resta))
+
+    def _ver_placas(self, agora):
+        """Placa em outra lingua na imagem: o narrador diz a traducao na hora. Legenda e voz vem primeiro."""
+        if not (self.na_sala() and self.sala.conectada) or self.pausado or getattr(self, "em_espera", False):
+            return
+        r = self.placas.tick(self.sala.imagem, bool(self.lido) or self.narr.ocupado(), agora)
+        if r:
+            self.narr.falar(r[1], "narrador", quem="", categoria="tela", nova=True, visto=time.time())
 
     def _talvez_carregar_visao(self):
         """Carrega a visao (CLIP) num momento CALMO: sem fala sendo gerada/tocada. Carregar no meio de uma fala travava a placa de video e abria um buraco de
@@ -1815,10 +2357,12 @@ class Nucleo:
                 self.avisar_estado()
             return
         self._empilhadas = []
+        self._pulou_buraco = False
         texto, nome = (self._ler_legenda(sct, self.area) if self._modo_legenda()
                        else self._ler(sct, self.area))
         if texto is None:
-            self._mudar_status("coberto")
+            if not self._pulou_buraco:
+                self._mudar_status("coberto")
             return
         if texto:
             nome = nome_sem_fala(nome, texto)
@@ -1838,6 +2382,7 @@ class Nucleo:
                         nome = ""                # so o objetivo na tela: o nome e da legenda que acabou de sair
                     elif sem != texto:
                         diag.ev("objetivo_colado", texto=texto[-50:])
+                        self._guardar_objetivo(texto[len(sem):], agora)
                         texto = sem
             texto = tirar_idioma(texto)      # "Espanhol Que se foda isso!" (etiqueta do jogo)
         if self._modo_legenda() and getattr(self, "frente_bloqueada", False):
@@ -1845,6 +2390,30 @@ class Nucleo:
         else:
             self._mudar_status("sem_video" if (self._modo_legenda() and not self.video.rect
                                                    and not self._jogo_na_frente()) else "lendo")
+        ant = getattr(self, "_ult_com_nome", None)
+        if texto and not nome and ant and agora - ant[2] <= 1.5:
+            limpo = rotulo_estragado(texto, ant[1])
+            if limpo:
+                diag.ev("rotulo_estragado", lido=texto[:40], nome=ant[0])
+                nome, texto = ant[0], limpo
+        if nome and texto:
+            self._ult_com_nome = (nome, texto, agora)
+            nome = self._mesmo_dono(nome, texto, agora)
+            # resto do rotulo mal lido na frente da fala: "Cê: Leif mais devagar" (Cal, 27/12)
+            m_r = re.match(r"^\W{0,2}([^\W\d_]{1,4}):\s+(?=\S)", texto)
+            # (o nome certo ja saiu: ate 3 letras e ":" e sempre resto dele, "Na: Caralho..." do Cal, 27/12)
+            if m_r and len(m_r.group(1)) <= len(nome) and (len(m_r.group(1)) <= 3
+                                                           or m_r.group(1)[0].lower() == nome[0].lower()):
+                texto = texto[m_r.end():]
+        if nome:
+            sem = sem_letreiro(texto)
+            if sem != texto and self.cfg.get("ler_letreiros", True):
+                # colado na fala, sem os colchetes: tambem e do narrador
+                self._ver_letreiro([(texto[len(sem):].strip(" .,:;-()[]|'\""), True)], True, agora)
+            texto = sem
+        elif capitulo_do_video(texto):
+            texto = ""
+        texto = letras_apagadas(texto, self.dic.conhece)
         if texto:
             self.sem_texto = 0
             self._nomes_hist = getattr(self, "_nomes_hist", collections.deque(maxlen=60))
@@ -1881,12 +2450,16 @@ class Nucleo:
             self.emitir("lido", {"texto": texto, "nome": nome})
         if texto and self._empilhadas:
             self._falar_empilhadas(agora)       # as de cima primeiro (estao na tela antes da de baixo)
+        self._dizer_objetivo_guardado(agora)
         for fala, nova, visto in self._separar_dialogo(self.leitor.tick(texto, agora)):
             if len(re.sub(r"[\W\d_]", "", fala)) < 2:      # "i", "-", "4": sujeira do OCR
                 diag.ev("descartei", motivo="curta demais", texto=fala)
                 continue
             if eh_relogio(fala):                             # tempo do player do video
                 diag.ev("descartei", motivo="relogio", texto=fala)
+                continue
+            if texto_da_sala(fala):
+                diag.ev("descartei", motivo="tela da Sala 3D", texto=fala[:60])
                 continue
             if self._lixo_curto(fala):
                 diag.ev("descartei", motivo="curta e embaralhada", texto=fala)
@@ -1937,7 +2510,7 @@ class Nucleo:
                 ant = getattr(self, "_ult_fala", None)
                 inicio = fala.lstrip("\"'“”«»-–— ")
                 # (objetivo logo depois de "Extraoficialmente..." nao e continuacao, 15/11)
-                continua = (ant and ant[0] and agora - ant[2] < 4.0 and not self._eh_objetivo(fala)
+                continua = (ant and ant[0] and agora - ant[2] < 4.0 and not self._eh_objetivo(fala) and not aviso_do_jogo(fala)
                             and not (ant[1].rstrip()[-1:] in ".!?" and not ant[1].rstrip().endswith("..")
                                      and pedaco_de_objetivo(fala))       # "até a pista de pouso." (24/11)
                             and (inicio[:1].islower() or ant[1].rstrip()[-1:] in ",;" or ant[1].rstrip().endswith("...")))
@@ -1957,7 +2530,7 @@ class Nucleo:
                 # do Jason; ele tambem aparece sozinho e sem nome na tela -> e do narrador (22/11)
                 diag.ev("objetivo_sem_dono", era=self.nome_pagina, texto=fala[:40])
                 self.nome_pagina = ""
-            elif (self.nome_pagina and (not nova or self.nome_pagina in fala.split()) and self._modo_legenda()
+            elif (self.nome_pagina and (not nova or normalizar(self.nome_pagina) in map(normalizar, fala.split())) and self._modo_legenda()
                     and self.na_sala() and self._perfil_com_nomes()
                     and objetivo_com_dono(sujeira_no_comeco(fala, self.nome_pagina))):
                 # "Siga o Donnie." grudado na fala do Jason, antes de ser visto sozinho; "Resgate o Donnie de
@@ -1971,17 +2544,41 @@ class Nucleo:
                 limpo = re.sub(r"[^\wÀ-ÿ]", "", p1)
                 proprio = (normalizar(limpo) == normalizar(self.nome_pagina.split()[0])
                            and p1.rstrip()[-1:] in ".:;")     # "Lenny. Talvez te chamem..." dito pelo Lenny
-                if proprio or (resto[:1].islower() and len(limpo) >= 4 and limpo[:1].isupper()
-                        and difflib.SequenceMatcher(None, normalizar(limpo), normalizar(self.nome_pagina)).ratio() >= 0.7):
+                # "Lucie Você! Dinheiro no balcão" (Lucia): quase o nome, sem virgula, e nao e o nome de outro
+                quase = (len(limpo) >= 4 and limpo[:1].isupper() and p1.rstrip()[-1:] not in ",!?"
+                         and normalizar(limpo) != normalizar(self.nome_pagina.split()[0])
+                         and difflib.SequenceMatcher(None, normalizar(limpo),
+                                                     normalizar(self.nome_pagina.split()[0])).ratio() >= 0.8
+                         and self.dic.freq.get(limpo.lower(), 0) < 600
+                         and limpo not in ((self.perfil.personagens if self.perfil else {}) or {}))
+                if not self._disse_nome(fala, agora) and (proprio or quase or (resto[:1].islower() and len(limpo) >= 4 and limpo[:1].isupper()
+                        and difflib.SequenceMatcher(None, normalizar(limpo), normalizar(self.nome_pagina)).ratio() >= 0.7)):
                     diag.ev("nome_tirado_da_fala", lido=p1, quem=self.nome_pagina)
                     fala = resto
             if self._modo_legenda():
-                limpa = sujeira_no_comeco(fala, self.nome_pagina)
+                limpa = fala if self._disse_nome(fala, agora) else sujeira_no_comeco(fala, self.nome_pagina)
                 if limpa != fala:
                     diag.ev("sujeira_no_comeco", lido=fala[:60], virou=limpa[:60], quem=self.nome_pagina)
                     fala = limpa
+                if ":" in fala:
+                    nomes = list((self.perfil.personagens if self.perfil else {}) or {}) + [self.nome_pagina]
+                    limpa = tirar_rotulos(fala, [n for n in nomes if n])
+                    if limpa != fala:
+                        diag.ev("rotulo_na_fala", lido=fala[:60], virou=limpa[:60], quem=self.nome_pagina)
+                        fala = limpa
                 if not fala:
                     continue
+                if self.nome_pagina and self._perfil_com_nomes():
+                    sem, obj = objetivo_no_fim(fala)
+                    if obj:
+                        diag.ev("descartei", motivo="objetivo no fim da fala", texto=obj[:60], quem=self.nome_pagina)
+                        fala = sem
+                sem = self._dita.tirar_ja_dita(self.nome_pagina, fala, agora)
+                if sem != fala:
+                    diag.ev("descartei", motivo="legenda de cima ja dita", texto=fala[:len(fala) - len(sem)][:60])
+                    fala = sem
+                    if not fala:
+                        continue
                 if self.nome_pagina and self._dita.repetida(self.nome_pagina, fala, agora):
                     diag.ev("descartei", motivo="mesma pessoa, dita ha pouco", texto=fala[:60])
                     continue
@@ -2018,20 +2615,26 @@ class Nucleo:
                         reg_v = self.legenda_frac if self._modo_legenda() else self.perfil.regiao
                         prob = self.visao.classificar(self._olhar(sct, self.area, reg_v))
                     # (se ainda nao esta pronta, _talvez_carregar_visao carrega num momento calmo)
-                f = self.elenco.observar(self.nome_pagina, fala, prob)
-                f = self._voz_do_figurante(self.nome_pagina, fala, f, nova, agora)
-                fig = eh_figurante(self.nome_pagina)
+                quem = self._protagonista_pela_cor(self.nome_pagina, fala, nova, agora)
+                if quem:
+                    f = self.elenco.observar(quem, fala)
+                else:
+                    quem = self.nome_pagina
+                    f = self.elenco.observar(quem, fala, prob)
+                    self._marcar_nome_visto(quem, f)
+                f = self._voz_do_figurante(quem, fala, f, nova, agora)
+                fig = eh_figurante(quem)
                 # legenda que veio DEPOIS da outra (conversa normal) entra na fila, mesmo de figurante:
                 # no fundo ela tocava por cima da fala anterior ("Ei, você é uma doida" + "Vai se foder"
                 # ao mesmo tempo, e duas "Pessoa desconhecida" respondendo uma a outra, 20/11 09:52).
                 # Fundo so nas legendas EMPILHADAS ao mesmo tempo (ver _falar_empilhadas).
-                self.narr.falar(fala, f["voz"], f.get("tom", 1.0), f.get("vel", 1.0), quem=self.nome_pagina,
+                self.narr.falar(fala, f["voz"], f.get("tom", 1.0), f.get("vel", 1.0), quem=quem,
                                 categoria=f["categoria"], nova=nova, visto=visto, figurante=fig)
-                self._quem_principal = self.nome_pagina
+                self._quem_principal = quem
                 if not f0 or nova:
                     self.emitir("personagens", self.personagens())
             elif self._eh_objetivo(fala):
-                diag.ev("descartei", motivo="objetivo do jogo", texto=fala[:60])
+                self._falar_objetivo(fala, nova, visto)
             elif self._lixo_sem_nome(fala):
                 diag.ev("descartei", motivo="sem nome e embaralhada", texto=fala[:60])
             else:

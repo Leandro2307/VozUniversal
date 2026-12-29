@@ -118,6 +118,12 @@ def main():
     viva = viva or ponte.garantir_ponte()
     nucleo.usa_ponte = viva is not None
     painel.iniciar(nucleo, porta)
+    try:
+        from nucleo.suspeitas import Suspeitas
+        nucleo.suspeitas = nucleo.narr.suspeitas = Suspeitas(cfg, nucleo.dic)
+        diag.testemunha = nucleo.suspeitas.evento
+    except Exception as e:
+        log("Guardar falas estranhas indisponível:", repr(e), tipo="aviso")
     if viva:
         nucleo.sala.ponte = ponte.ClientePonte(nucleo, lambda: encerrar(nucleo))
         nucleo.sala.ponte.iniciar(*viva)
@@ -127,8 +133,9 @@ def main():
         import keyboard
         keyboard.add_hotkey("f10", nucleo.alternar_pausa)
         keyboard.add_hotkey("f11", lambda: nucleo.pedir(nucleo.repetir))
+        keyboard.add_hotkey("f9", nucleo.marcar_erro)
     except Exception as e:
-        log("Teclas F10/F11 indisponíveis:", repr(e), tipo="aviso")
+        log("Teclas F9/F10/F11 indisponíveis:", repr(e), tipo="aviso")
     threading.Thread(target=nucleo.rodar, daemon=True).start()
     log("Pronto — abra o jogo e jogue.", tipo="ok")
     if "--sem-janela" in sys.argv:

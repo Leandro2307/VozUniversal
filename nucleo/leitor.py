@@ -372,13 +372,23 @@ class Leitor:
             nota += len(w) if ok else -1.5 * len(w)      # por letra: "in o" nao vale mais que "indo"
         return nota
 
-    def _pedaco_de_leitura_maior(self, total, agora):
+    def _pedaco_de_leitura_maior(self, total, agora, so_meio=None):
         if len(total) < 10:
             return False
+        if so_meio is not None:
+            pm = [normalizar(w) for w in so_meio.split() if normalizar(w)]
+            if len(pm) < 2:
+                return False
         for t, c in reversed(self.recentes_raw):
-            if agora - t > 1.5 or t < self.sumiu_ate:
+            if agora - t > (2.5 if self.falado_norm else 1.5) or t < self.sumiu_ate:
                 break
             nc = normalizar(c)
+            if so_meio is not None:
+                pc = [normalizar(w) for w in c.split() if normalizar(w)]
+                if (len(pc) < len(pm) + 2 or pc[0] != pm[0] or pc[-1] != pm[-1] or c.rstrip("\"' )")[-1:] not in FIM
+                        or len(nc) < len(total) + 6 or alinhar(total, nc)[0] < 0.85):
+                    continue
+                return True
             if len(nc) >= len(total) + 6 and alinhar(total, nc)[0] >= 0.85:
                 # FRASES INTEIRAS da leitura maior nao sao pedaco: na troca o OCR le a legenda
                 # velha e a nova juntas ("Bora tirar esse pessoal daqui, cara! Lado errado, por
@@ -389,6 +399,24 @@ class Leitor:
                 if any(abs(len(x) - len(total)) <= 4 and semelhanca(x, total) >= 0.8 for x in inteiras):
                     continue
                 return True
+        return False
+
+    def _placa_no_comeco(self, texto, agora):
+        """So o FIM de uma legenda recem-lida, com uma placa do cenario (palavra em maiusculas) no lugar do comeco:
+        "Boa i WORKS olha pra mim." depois de 'Cara, eu passo reto por placas de "Pare" desde sempre e olha pra
+        mim.' (placa BOATWORKS atras da legenda, 27/12: saia na voz do narrador antes da frase certa)."""
+        orig = texto.split()
+        pt = [normalizar(w) for w in orig]
+        for t, c in reversed(self.recentes_raw):
+            if agora - t > 1.5 or t < self.sumiu_ate:
+                break
+            pc = [normalizar(w) for w in c.split()]
+            n = 0
+            while n < min(len(pt), len(pc)) and pt[-1 - n] and pt[-1 - n] == pc[-1 - n]:
+                n += 1
+            if n >= 3 and n < len(pt) and len(pc) >= len(pt) + 4:
+                if any(len(w) >= 4 and w.isalpha() and w.isupper() and normalizar(w) not in pc for w in orig[:-n]):
+                    return True
         return False
 
     def _instavel(self, texto, agora):
@@ -418,6 +446,44 @@ class Leitor:
         pt = [normalizar(w) for w in texto.split() if normalizar(w)]
         return 0.5 <= r <= 2.0 and bool(pc) and bool(pt) and pc[0] == pt[0] and pc[-1] == pt[-1]
 
+    def _ruidoso(self, agora):
+        """OCR embaralhado (legenda em cima da agua clara, 29/11 no barco): quase cada leitura dos ultimos
+        2,5 s sai diferente e varias tem palavra que nao existe ou pontuacao no meio da palavra."""
+        rec = [c for t, c in self.recentes_raw if agora - t <= 2.5]
+        dist = set(rec)
+        if len(rec) < 6 or len(dist) < 0.6 * len(rec):
+            return False
+        return sum(1 for c in dist if self._tem_estranha(c) or re.search(r"[^\W\d_][.\-:;'][^\W\d_]", c)) >= 2
+
+    def _inicio_legenda(self, texto, agora):
+        """Quando esta legenda comecou a aparecer, contando as leituras com palavras faltando ("É, e tudo."
+        e "eu trouxe cogumelos e tudo." sao a mesma "É, eu trouxe cogumelos e tudo.")."""
+        def pal(s):
+            return {w for w in (normalizar(x) for x in s.split()) if len(w) >= 3}
+        p = pal(texto)
+        lim = max(self.sumiu_ate, getattr(self, "t_emitiu", 0.0))
+        t0 = agora
+        for t, c in reversed(self.recentes_raw):
+            if agora - t > 3.0 or t <= lim:
+                break
+            if not (p & pal(c)) and semelhanca(normalizar(c), normalizar(texto)) < 0.4:
+                break
+            t0 = t
+        return t0
+
+    def _mais_completa(self, texto, agora):
+        """Cena ruidosa: entre as leituras desta legenda, a MAIOR que contem esta (o OCR comeu palavras
+        nesta), terminando a frase, com mais palavras de verdade."""
+        base = normalizar(texto)
+        lim = max(self.sumiu_ate, getattr(self, "t_emitiu", 0.0))
+        maiores = [c for t, c in self.recentes_raw
+                   if agora - t <= 3.0 and t > lim and len(normalizar(c)) > len(base) + 4
+                   and c.rstrip("\"' )")[-1:] in FIM and alinhar(base, normalizar(c))[0] >= 0.85]
+        if not maiores:
+            return texto
+        m = max(dict.fromkeys(maiores), key=lambda c: (self._nota(c), len(c)))
+        return m if self._nota(m) > self._nota(texto) else texto
+
     def _melhor_versao(self, texto, agora, so_primeira=False):
         """so_primeira: `texto` e a 1a frase de uma legenda com varias; compara com a 1a frase das
         outras leituras ("Queg;qüeeu fale o quê?" + "Quer que eu fale o quê?" -> a certa)."""
@@ -443,12 +509,23 @@ class Leitor:
         cands = [texto] + [c for c in dict.fromkeys(run) if c != texto
                            and (c.rstrip("\"' )")[-1:] == fim or (cortada and c.rstrip("\"' )")[-1:] in FIM))
                            and self._tamanho_ok(c, texto)]
+        vezes = collections.Counter(normalizar(c) for c in run)
+        if vezes[base] >= 2:
+            # esta leitura ja se repetiu: uma lida UMA vez so, com menos palavras e com palavra trocada, e a
+            # estragada, mesmo que a palavra exista ("carga! safra!" por "carga! Papito de saida!", 27/12)
+            pal = lambda s: [normalizar(w) for w in s.split() if normalizar(w)]      # ("- - Ei": 1 palavra)
+            pt = pal(texto)
+            cands = [texto] + [c for c in cands[1:] if vezes[normalizar(c)] >= 2 or len(pal(c)) >= len(pt)
+                               or all(w in pt for w in pal(c))]
         try:
             melhor = self._juntar(cands)
         except Exception as e:
             diag.ev("juntar_erro", erro=repr(e)[:120])
             return texto
-        return melhor if self._nota(melhor) >= self._nota(texto) else texto
+        melhor = melhor if self._nota(melhor) >= self._nota(texto) else texto
+        if not so_primeira and self._ruidoso(agora):
+            melhor = self._mais_completa(melhor, agora)
+        return melhor
 
     def _fechar(self, quando):
         if self.falado_norm and not getattr(self, "emitiu", False) and self.ultima:
@@ -512,6 +589,7 @@ class Leitor:
         self.falou = True
         self.emitiu = True
         self.repetir = fala if nova else (self.repetir + " " + fala).strip()
+        self.t_emitiu = agora
         return [(fala, nova, min(t for _, t in frases))]
 
     def _despejar(self, agora):
@@ -569,6 +647,58 @@ class Leitor:
         self._fechar(agora)
         return saida
 
+    def _lida_igual(self, texto, agora):
+        """A legenda terminada ja foi lida IGUAL 3x: palavra desconhecida e de outra lingua, nao erro de
+        leitura ("Não quer um leche caliente, algo assim?" esperava 1,2 s, GTA 6 27/12)."""
+        if texto.rstrip("\"' )")[-1:] not in FIM:
+            return False
+        n = normalizar(texto)
+        return sum(agora - t <= 1.5 and normalizar(c) == n for t, c in self.recentes_raw) >= 3
+
+    def _mais_lida(self, melhor, texto, agora):
+        """A leitura que se repete ganha da "melhor" que saiu uma vez so: "Garçonete Outra? Não quer..." (nome
+        colado, e o "Outra?" era falado de novo) e "Dois, eso menu." no lugar de "Dois, e o menu." (27/12)."""
+        a, b = normalizar(texto), normalizar(melhor)
+        if a == b or texto.rstrip("\"' )")[-1:] not in FIM:
+            return melhor
+        lidas = [normalizar(c) for t, c in self.recentes_raw if agora - t <= 1.5]
+        if self._lida_igual(texto, agora) and lidas.count(b) <= 1 and b.endswith(a):
+            return texto                   # so ganhou alguma coisa colada no comeco
+        if abs(len(a) - len(b)) <= 1 and lidas.count(a) >= 2 > lidas.count(b) and not self._tem_estranha(texto):
+            return texto
+        return melhor
+
+    @staticmethod
+    def _com_travessao(melhor, lido):
+        """Juntar as leituras perdia o " - " ("CONTA SUSPENSA - Devido a..."), que e a pausa da voz."""
+        for a, b in re.findall(r"(\S+)\s+[-–—]\s+(?=(\S+))", lido):
+            melhor = melhor.replace(f"{a} {b}", f"{a} - {b}", 1)
+        return melhor
+
+    def _final_que_pisca(self, texto, total, agora):
+        """O fim da legenda ora e lido, ora nao ("...esse lugar é" / "é foda.": o GTA 6 escreve o palavrao
+        em cinza). Se a inteira ja foi lida 2x ha instantes, vale ela: esperava ate 1,2 s. -> texto ou None"""
+        if texto.rstrip("\"' )")[-1:] in FIM or len(total) < 12 or self.falado_norm:
+            return None
+        maiores = [t for q, t in self.recentes_raw if agora - q <= 1.0
+                   and 0 < len(normalizar(t)) - len(total) <= 16 and normalizar(t).startswith(total)]
+        com_fim = [t for t in maiores if t.rstrip("\"' )")[-1:] in FIM]
+        if not com_fim:
+            return None
+        vistos = collections.Counter(normalizar(t) for t in maiores)
+        melhor = max(com_fim, key=lambda t: vistos[normalizar(t)])
+        if len(dividir_frases(melhor)) > 1 or self.ultima and normalizar(melhor) in self.ultima[0]:
+            return None                    # rabo da legenda que acabou de ser falada
+        if vistos[normalizar(melhor)] >= 2:
+            return melhor
+        # lida inteira so 1x: vale se so falta a ultima palavra, ela existe e o resto ja foi lido 2x
+        pal = melhor.split()
+        base = normalizar(" ".join(pal[:-1]))
+        firme = sum(normalizar(t) == base for q, t in self.recentes_raw if agora - q <= 1.0)
+        if total == base and firme >= 2 and len(normalizar(pal[-1])) >= 4 and self._conhecida(pal[-1]):
+            return melhor
+        return None
+
     def tick(self, texto, agora):
         """-> [(texto_para_falar, pagina_nova, visto_em)]"""
         if not texto:
@@ -590,6 +720,9 @@ class Leitor:
         total = normalizar(texto)
         if len(total) < 2:
             return []
+        inteira = self._final_que_pisca(texto, total, agora)
+        if inteira:
+            texto, total = inteira, normalizar(inteira)
         # efeito de digitacao. Se a leitura anterior ja terminava a frase ("...vamos saindo?"), a
         # legenda apareceu INTEIRA: ela "crescer" agora e so o OCR piscando no fundo do video
         # (15/11: falou "Sabe, o e você tá vestindo agora já tá bem" + "saindo?")
@@ -598,8 +731,19 @@ class Leitor:
             return bool(s) and s[-1] in FIM
         crescendo = (len(total) > len(self.visto[0]) and agora - self.visto[1] < 1.0
                      and not (termina(getattr(self, "visto_raw", "")) and termina(texto)))
-        if (not self.falado_norm and not crescendo and not termina(texto)
+        # a 1a frase ja saiu e a leitura perdeu o FIM da linha: "Ah, qual é, mano. A IAA o" logo depois de
+        # "...A IAA, o FIB, CC," (27/12: saia "A IAA o", "FIB," e o resto sumia)
+        if (self.falado_norm and not crescendo and not termina(texto) and len(total) > len(self.falado_norm)
                 and self._pedaco_de_leitura_maior(total, agora)):
+            return []
+        if not self.falado_norm and self._placa_no_comeco(texto, agora):
+            return []
+        if not self.falado_norm and (
+                (not crescendo and not termina(texto) and self._pedaco_de_leitura_maior(total, agora))
+                # a MESMA frase com palavras do MEIO comidas pelo OCR (mesma 1a e ultima palavra), logo
+                # depois da inteira: "se fizerem isso, épicas." x "Se fizerem isso, vão voltar umas
+                # lembranças épicas." (29/11: saiu o pedaco, "épicas." e depois a inteira)
+                or self._pedaco_de_leitura_maior(total, agora, so_meio=texto)):
             # leitura que e so um PEDACO de uma leitura mais completa desta mesma legenda, vista ha
             # instantes (o OCR comeu o comeco: "fale o quê? Pra" depois de "Quer que eu fale o quê?
             # Pra botar na agenda?"): nao vota, senao o pedaco ganha e e falado (15/11)
@@ -662,6 +806,11 @@ class Leitor:
                 # 0,4 s bastam (antes 0,7 s; "Srta. Gaskill...", "Capítulo 1: Colter", 14/11)
                 need = (self.estab if completa else self.sem_pont if getattr(self, "digitando", False)
                         else max(self.estab, float(self.cfg.get("sem_pontuacao_inteira_ms", 300)) / 1000))
+                # (normalizar() cola as palavras: a ultima sai do texto original)
+                if f.rstrip("\"')")[-1:] not in FIM and normalizar((f.split() or [""])[-1]) in NAO_TERMINA:
+                    # "...me juntei com uma ladra de": a ultima linha ("carros.") ainda nao foi lida, e a
+                    # voz esticava o fim da frase cortada (3,1 s viravam 4,3 s, GTA 6 26/12)
+                    need = max(need, float(self.cfg.get("frase_cortada_ms", 800)) / 1000)
                 fechada = v[0] >= max(2, round(need / self.intervalo * 0.75)) and agora - v[1] >= need
                 if j == 0 and not self.falado_norm:
                     # OCR instavel (cada leitura sai diferente: fundo claro atras da legenda): espera
@@ -669,7 +818,14 @@ class Leitor:
                     # (15/11: "Sabe, o você tá vestindo agora já tá bem vamos saindo?" sem "bonito, então")
                     t_ini, variantes = self._instavel(texto, agora)
                     espera = float(self.cfg.get("espera_instavel_s", 1.0))
-                    if variantes >= 3 and agora - t_ini < espera:
+                    if (inteira and len(fr) == 1) or self._lida_igual(texto, agora):
+                        fechada = True             # ja lida inteira e igual: nao e leitura instavel
+                    elif variantes >= 3 and agora - t_ini < espera:
+                        fechada = False
+                    elif (fechada and self._ruidoso(agora)
+                          and agora - self._inicio_legenda(texto, agora) < float(self.cfg.get("espera_ruido_s", 0.9))):
+                        # cena ruidosa: a 1a leitura que se repete costuma ter palavras comidas ("É, e
+                        # tudo." antes de "É, eu trouxe cogumelos e tudo.", 29/11): junta mais leituras
                         fechada = False
                     elif (not fechada and variantes >= 3 and len(fr) == 1 and completa
                           and agora - t_ini >= espera + 0.3):
@@ -695,9 +851,9 @@ class Leitor:
         if prontas and ini == 0 and fim_raw >= len(texto.rstrip()) - 1:
             # a legenda INTEIRA vai ser falada de uma vez: entre as leituras dos ultimos instantes
             # (o OCR "pisca" no fundo claro do video), fala a com mais palavras de verdade
-            melhor = self._melhor_versao(texto, agora)
+            melhor = self._com_travessao(self._mais_lida(self._melhor_versao(texto, agora), texto, agora), texto)
             t_ini, _ = self._instavel(texto, agora)
-            if self._tem_estranha(melhor) and agora - t_ini < float(self.cfg.get("espera_estranha_s", 1.0)):
+            if self._tem_estranha(melhor) and not self._lida_igual(melhor, agora) and agora - t_ini < float(self.cfg.get("espera_estranha_s", 1.0)):
                 # ainda tem palavra embaralhada ("ueuoctldade"): espera mais leituras (a certa,
                 # "velocidade", chegou na mesma hora, 15/11). Frase limpa sai na hora.
                 return []
@@ -708,7 +864,7 @@ class Leitor:
         elif prontas and ini == 0 and not self.falou:
             # so a 1a frase de uma legenda com varias vai ser falada agora: junta so ela
             f0, t0 = prontas[0]
-            melhor = self._melhor_versao(f0, agora, so_primeira=True)
+            melhor = self._com_travessao(self._melhor_versao(f0, agora, so_primeira=True), f0)
             if melhor.split() != f0.split():
                 diag.ev("melhor_versao", lido=f0, virou=melhor)
                 prontas = [(melhor, t0)] + prontas[1:]

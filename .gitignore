@@ -1,6 +1,7 @@
 # pessoal / gerado ao usar
 config.json
 abafar_estado.json
+objetivos.json
 log.txt
 perfis/
 diagnostico/
@@ -12,6 +13,8 @@ __pycache__/
 # pesados: o instalador baixa sozinho
 recursos/piper_vozes/
 banco_vozes/*/latentes.pt
+banco_vozes/*/timbre.json
+banco_vozes/*/estilo_vivo.pt
 banco_vozes/_originais/
 banco_vozes/_antigas/
 
@@ -23,5 +26,6 @@ instalador/programa.zip
 *.spec
 Iniciar Voz Universal.bat
 recursos/kokoro/
+recursos/tradutor*/
 graphify-out/
 nucleo/graphify-out/

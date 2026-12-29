@@ -208,6 +208,8 @@ select{background:var(--card2);color:var(--texto);border:1px solid var(--linha);
     <button class="btn unica lucia" data-voz="lucia" title="Ligado: todos os personagens (e o narrador) falam com a voz da Lucia. Usa a voz Clonada.">🎙 Voz da Lucia</button>
     <button class="btn unica jason" data-voz="jason" title="Ligado: todos os personagens (e o narrador) falam com a voz do Jason. Usa a voz Clonada.">🎙 Voz do Jason</button>
     <button class="btn unica dupla" data-voz="dupla" title="Ligado: homens, meninos e idosos falam com a voz do Jason; mulheres, meninas e idosas com a voz da Lucia. O narrador fica com o Jason. Usa a voz Clonada.">👫 Lucia + Jason</button>
+    <button class="btn" id="btnSuspeitas" title="Ouvir as últimas falas e as estranhas, com a imagem da legenda, e dizer qual saiu errada">Conferir falas</button>
+    <button class="btn" id="btnMarcar" title="A última fala saiu errada? Guarda o som e a legenda para conferir depois">⚑ Marcar erro <span class="kbd">F9</span></button>
     <button class="btn" id="btnRepetir">↻ Repetir <span class="kbd">F11</span></button>
     <button class="btn prim" id="btnPausar">⏸ Pausar <span class="kbd">F10</span></button>
   </header>
@@ -465,6 +467,8 @@ function ajustes(){
   $("#ajustes").innerHTML =
     fx("volume","Volume","Altura das vozes",0.1,1.5,0.05) +
     fx("velocidade","Velocidade geral","Ritmo de todas as falas",0.8,1.4,0.01) +
+    ch("pc_livre","Modo PC livre","Usa mais o processador e a placa para ler e falar mais cedo. Ligue só para ver vídeo ou jogar pelo console; desligue para jogar neste PC. Vale por completo ao reabrir o programa") +
+    ch("sotaque_espanhol","Sotaque espanhol","Quando a legenda vem marcada com [Espanhol], a voz lê o português com sotaque espanhol") +
     ch("abafar_jogo","Abafar o jogo","Abaixa o som do jogo/vídeo enquanto a voz em português fala (a voz original em inglês fica no fundo; a música volta logo depois)") +
     fx("abafar_nivel","Volume do jogo abafado","0 = mudo · 0,25 = recomendado · 1 = sem abafar",0,1,0.05) +
     ch("visao","Visão","Olha a imagem do personagem para descobrir sexo e idade") +
@@ -490,6 +494,8 @@ function logs(novo){
 // ---------------------------------------------------------------- topo: botoes
 $("#btnPausar").onclick = () => api("pausar");
 $("#btnRepetir").onclick = () => api("repetir");
+$("#btnMarcar").onclick = () => api("marcar_erro");
+$("#btnSuspeitas").onclick = () => api("ver_suspeitas");
 // "Voz da Lucia" / "Voz do Jason": so um ligado por vez; clicar no que esta ligado desliga
 document.querySelectorAll("button.unica").forEach(b => b.onclick = () => {
   const vid = (E.config.voz_unica === b.dataset.voz) ? "" : b.dataset.voz;

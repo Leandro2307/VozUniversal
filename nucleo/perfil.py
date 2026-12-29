@@ -60,9 +60,37 @@ class Perfil:
                     and (f.get("falas", 0) <= 1 or (not f.get("anonimo") and (palavra_comum(n) or len(n.strip()) <= 2)))]
             for n in lixo:
                 pers.pop(n, None)
+            self._consertar_estragados(pers)
 
         if self.exe and not self.exe.startswith("tela_inteira"):
             self.herdar_personagens(self.dados["titulo"])
+
+    @staticmethod
+    def _consertar_estragados(pers):
+        """Ficha salva com o nome estragado pelo OCR ("Xésoas locais", 407 falas no GTA 6 com outra voz;
+        "TrabalhadoreS", "Preêidiária") passa para o nome certo; se o certo ja existe, junta as falas
+        nele (fica a voz do certo). As corrigidas no painel ("fixo") ficam como estao."""
+        from .tela import _FREQ
+        from .limpeza import consertar_nome_estragado
+        if len(_FREQ) < 1000:
+            return
+        falas = {k: (v or {}).get("falas", 0) for k, v in pers.items()}
+        for n in list(pers):
+            f = pers.get(n) or {}
+            if f.get("fixo") or f.get("anonimo"):
+                continue
+            try:
+                certo = consertar_nome_estragado(n, _FREQ, falas)
+            except Exception:
+                continue
+            if not certo or certo == n:
+                continue
+            if certo in pers:
+                pers[certo]["falas"] = pers[certo].get("falas", 0) + f.get("falas", 0)
+                pers.pop(n, None)
+            else:
+                pers[certo] = pers.pop(n)
+            falas[certo] = falas.pop(n, 0) + falas.get(certo, 0)
 
     def herdar_personagens(self, titulo):
         """Traz os personagens ja conhecidos de outros perfis/grupos com o MESMO jogo no titulo:
