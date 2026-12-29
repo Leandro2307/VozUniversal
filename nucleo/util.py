@@ -108,7 +108,7 @@ PADRAO = {
     "memoria_s": 8,
     "interromper_ao_avancar": False,   # False: a fala anterior acelera para alcancar (nao corta)
     "guardar_suspeitas": True,    # guarda as falas estranhas em diagnostico\\suspeitas
-    "acelerar_max": 1.5,           # teto da pressa para alcancar a legenda; so com a fila cheia (era 1,6 a toda hora)
+    "acelerar_max": 1.6,
     "legenda_altura_min": 0.62,    # so le legenda com o meio abaixo desta altura do video (embaixo, no centro)
     "ler_texto_tela": False,       # texto escrito na cena (celular, carta): desligado, so legendas
     "pular_atual_apos": 3,         # legendas atras para cortar a que toca (3 encavaladas: pula so a do meio)
@@ -158,10 +158,8 @@ def carregar_config():
     salvo = ler_json(CONFIG, {}) or {}
     if not salvo.get("ajuste_2311") and salvo.get("estabilidade_ms") == 200:
         salvo["estabilidade_ms"] = 110       # config de antes (o padrao era 200)
-    if not salvo.get("ajuste_2912") and salvo.get("acelerar_max") == 1.6:
-        salvo["acelerar_max"] = 1.5          # config de antes (o padrao era 1,6)
     cfg.update(salvo)
-    cfg["ajuste_2311"] = cfg["ajuste_2912"] = True
+    cfg["ajuste_2311"] = True
     gravar_json(CONFIG, cfg)
     return cfg
 

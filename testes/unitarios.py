@@ -406,7 +406,7 @@ confere("fala com verbo nao e objetivo", _g._objetivo_sozinho("Espere aí, Jason
 # 2a frase da MESMA legenda nao acelera so por ter esperado a 1a tocar (18/11: 204 de 311 aceleradas)
 from nucleo.vozes import Narrador   # noqa: E402
 _nv = Narrador.__new__(Narrador)
-_nv.cfg = {"acelerar_max": 1.5}
+_nv.cfg = {"acelerar_max": 1.6}
 _nv.pag, _nv.chegada, _nv.ideal_fim, _nv.mudas = 1, {}, {}, set()
 _agora = _t.time()
 _nv.ideal_fim[1] = (_agora - 6.0) + 5.4          # legenda vista ha 6 s; a 1a frase tem 5,4 s de fala
@@ -415,10 +415,7 @@ _info["ideal"] = _nv._inicio_ideal(1, _info["visto"])
 confere("2a frase em dia nao acelera", _nv._ritmo_inicial(1, _info, 2.5), 1.0)
 _nv.ideal_fim[1] = (_agora - 6.0) + 2.0           # a legenda inteira esta 4 s atrasada: acelera
 _info["ideal"] = _nv._inicio_ideal(1, _info["visto"])
-confere("legenda atrasada acelera", 1.2 < _nv._ritmo_inicial(1, _info, 2.5) <= 1.3, True)
-_info2 = {"visto": _agora - 2.2}                  # fala curta que so saiu atrasada, ninguem esperando: quase normal
-_info2["ideal"] = _nv._inicio_ideal(2, _info2["visto"])
-confere("so atrasada, sem fila: pouca pressa", 1.0 < _nv._ritmo_inicial(2, _info2, 1.2) < 1.15, True)
+confere("legenda atrasada acelera", _nv._ritmo_inicial(1, _info, 2.5) > 1.3, True)
 confere("fala nova: inicio ideal e quando apareceu", _nv._inicio_ideal(2, _agora - 1.0), _agora - 1.0)
 # a mesma fala lida de novo com 1-2 letras diferentes nao repete
 import collections as _col   # noqa: E402
@@ -474,11 +471,9 @@ def _na_fila(espera, *letras):
     nv.letras_pag = dict(enumerate(letras, 2))
     return nv
 confere("ninguem esperando: normal", _na_fila(0)._ritmo(1, 3.0, 1.5), 1.0)
-confere("1 esperando ha pouco, fala acabando: quase normal", 1.0 < _na_fila(0.5, 30)._ritmo(1, 1.2) < 1.15, True)
-confere("1 esperando, 2 s na frente: fala rapida, longe do teto", 1.15 < _na_fila(0.6, 10)._ritmo(1, 2.0) < 1.3, True)
-confere("fala que ja vai ser pulada (3 s): pressa de verdade", 1.3 <= _na_fila(1.5, 10)._ritmo(1, 2.0) < 1.5, True)
+confere("1 esperando: acelera sem ir ao teto", 1.2 < _na_fila(0.5, 30)._ritmo(1, 1.2) < 1.55, True)
 confere("mais encavalado, mais rapido", _na_fila(0.5, 30, 30)._ritmo(1, 1.2) > _na_fila(0.5, 30)._ritmo(1, 1.2), True)
-confere("muito encavalado: so ate o teto", _na_fila(2.0, 60, 60, 60)._ritmo(1, 3.0), 1.5)     # era 1,6 ate 28/12
+confere("muito encavalado: so ate o teto", _na_fila(2.0, 60, 60, 60)._ritmo(1, 3.0), 1.6)
 confere("quase no fim: nao muda", _na_fila(0.5, 30)._ritmo(1, 0.2, 1.2), 1.2)
 _nm = _na_fila(5.0, 30)
 _nm.mudas = {2}
@@ -487,70 +482,10 @@ _npg = Nucleo.__new__(Nucleo)
 _npg.na_sala, _npg.exe_frente = (lambda: False), "chrome.exe"
 _npg.titulo_frente = "Conferir falas - Google Chrome"
 confere("a pagina Conferir falas nao e lida", _npg._pagina_sem_video(), True)
-# a fala ainda sendo gerada: o que falta e o PREVISTO pelas letras, nao so o 1o pedaco (o ritmo ja comeca certo)
-import queue as _fq   # noqa: E402
-_nf = _na_fila(0.5, 30)
-_nf.audio, _nf._fala_prev = _fq.Queue(), (7, 2.4)
-confere("falta = previsto enquanto gera", _nf._falta(1, 7, 0.4, 0.0), 2.4)
-confere("previsto desconta o que ja tocou", round(_nf._falta(1, 7, 0.4, 1.0), 2), 1.4)
-_nf.audio.put((0, 1, None, 24000, {"id": 7, "fim": True}))
-confere("fala toda gerada: falta o que esta na fila", _nf._falta(1, 7, 0.4, 0.0), 0.4)
-confere("outra fala: so o gerado", _nf._falta(1, 8, 0.4, 0.0), 0.4)
-_r, _passos = 1.4, 0
+_r, _passos = 1.6, 0
 while _r > 1.04 and _passos < 50:
     _r, _passos = Narrador._proximo_ritmo(_r, 1.0), _passos + 1
 confere("volta ao normal em ~1 s, aos poucos", 6 <= _passos <= 12, True)
-confere("sobe sem tranco (0,06 por passo)", round(Narrador._proximo_ritmo(1.0, 1.3), 2), 1.06)
-# volume da voz clonada: o mesmo ganho do comeco ao fim da fala, aprendido da propria voz (29/12)
-from nucleo.vozes import NivelVoz as _NV, ReamostradorFino as _RF, Timbre as _TB, correcao_timbre as _ct, TIMBRE_BANDAS as _TBD   # noqa: E402
-# tom da voz clonada com filtro de verdade: o mesmo tamanho do Reamostrador, em pedacos, sem perder o fim
-_rf = _RF(0.884)
-_x = (np.sin(2 * np.pi * 8000 * np.arange(72000) / 24000) * 0.3).astype(np.float32)     # 8 kHz: onde o simples perdia 3,6 dB
-_y = np.concatenate([_rf(_x[a:a + 9000]) for a in range(0, 72000, 9000)] + [_rf.fim()])
-confere("tom fino: tamanho certo (com o fim)", abs(len(_y) - int(72000 / 0.884)) <= 2, True)
-confere("tom fino: nao come o agudo", abs(20 * np.log10(np.sqrt((_y[4800:-4800] ** 2).mean()) / (0.3 / 2 ** 0.5))) < 0.5, True)
-confere("tom 1.0: devolve igual", _RF(1.0)(_x[:100]) is not None and len(_RF(1.0).fim()), 0)
-# timbre: a correcao leva a voz gerada para o espectro da amostra, com freio
-_ger, _am = np.zeros(len(_TBD) - 1), np.zeros(len(_TBD) - 1)
-_ger[-3:] = 10.0                      # chiado sobrando 10 dB nos agudos
-_am[9:12] = 20.0                      # amostra com muito mais corpo
-_c = _ct(_ger, _am)
-confere("timbre: corta o chiado ate o limite", round(float(_c[-1]), 1), -6.0)
-confere("timbre: sobe o corpo so ate +3 dB", round(float(_c[10]), 1), 3.0)
-confere("timbre: nao mexe abaixo de 110 Hz", float(_c[0]), 0.0)
-_fl = _TB(_TB.filtro(np.zeros(len(_TBD) - 1)))
-# estilo vivo: so fala exaltada, xingamento ou pergunta; e o pedaco da amostra com a entonacao mais variada
-from nucleo.vozes import fala_viva as _fv, pedaco_vivo as _pv   # noqa: E402
-confere("xingamento pede estilo vivo", _fv("Vai se foder"), True)
-confere("exclamacao pede estilo vivo", _fv("Ah, porra!"), True)
-confere("pergunta pede estilo vivo", _fv("O que você tá fazendo com o carro da minha mãe, hein?"), True)
-confere("afirmacao calma fica no estilo medio", _fv("A gente tava brigando pra ver quem ia dirigir"), False)
-confere("'deputado' nao e xingamento", _fv("O deputado chegou cedo"), False)
-def _voz_falsa(hz, vai, seg=6.0):
-    """Um "tom de voz" de mentira: sobe e desce `vai` semitons em volta de `hz`."""
-    t = np.arange(int(22050 * seg)) / 22050
-    f = hz * 2 ** (vai * np.sin(2 * np.pi * 0.7 * t) / 12)
-    return (0.3 * np.sign(np.sin(2 * np.pi * np.cumsum(f) / 22050)) * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t) ** 2)).astype(np.float32)
-_am = np.concatenate([_voz_falsa(130, 0.5), _voz_falsa(130, 0.5), _voz_falsa(135, 5.0), _voz_falsa(130, 0.5), _voz_falsa(130, 0.5)])
-confere("pedaco vivo: o de tom mais variado", _pv(_am, 22050), 12.0)
-_am2 = np.concatenate([_voz_falsa(130, 0.5), _voz_falsa(130, 0.5), _voz_falsa(135, 3.0), _voz_falsa(200, 5.0), _voz_falsa(130, 0.5)])
-confere("pedaco vivo: nao o de tom muito acima do normal da voz", _pv(_am2, 22050, passo=6.0), 12.0)   # (janelas inteiras)
-confere("amostra curta: sem estilo vivo", _pv(_voz_falsa(130, 3.0, 9.0), 22050), None)
-_z = np.concatenate([_fl(_x[a:a + 6000]) for a in range(0, 24000, 6000)])
-confere("timbre zerado: som igual (so 5 ms depois)", float(np.abs(_z[120:] - _x[:24000 - 120]).max()) < 0.01, True)
-_nvz = _NV()
-confere("voz nova: ganho do XTTS tipico", round(_nvz.ganho("x"), 2), round(_NV.ALVO / _NV.TIPICO, 2))
-_som = (np.sin(2 * np.pi * 150 * np.arange(48000) / 24000) * 0.4).astype(np.float32)
-_soma = [0.0, 0]
-_NV.medir(_som, 24000, _soma)
-_NV.medir(np.zeros(24000, np.float32), 24000, _soma)      # silencio nao entra na conta
-_nvz.aprender("x", _soma, 24000)
-confere("aprende o volume da voz (sem o silencio)", abs(_nvz.nivel["x"] - 0.4 / 2 ** 0.5) < 0.01, True)
-confere("voz alta ganha menos", _nvz.ganho("x") < _nvz.ganho("outra"), True)
-_soma = [0.0, 0]
-_NV.medir(_som[:4800] * 0.1, 24000, _soma)
-_nvz.aprender("y", _soma, 24000)
-confere("fala curta demais nao ensina o volume", "y" in _nvz.nivel, False)
 import numpy as _npr   # noqa: E402
 _tom = _npr.sin(2 * _npr.pi * 150 * _npr.arange(48000) / 24000).astype(_npr.float32) * 0.3
 from nucleo.vozes import acelerar as _acel   # noqa: E402

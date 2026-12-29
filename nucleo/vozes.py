@@ -458,39 +458,6 @@ class Reamostrador:
         return np.interp(idx, np.arange(n), x).astype(np.float32)
 
 
-class ReamostradorFino:
-    """O mesmo que o Reamostrador (muda o tom tocando mais rapido/devagar), com filtro de verdade (soxr).
-    A interpolacao simples do Reamostrador come agudo em toda voz com tom diferente de 1 (medido com ruido,
-    29/12, tom 0,88 a 1,08: -1,8 dB em 5-7 kHz, -3,6 em 7-9 e -5,6 em 9-10,5 kHz) e ainda espelha som para
-    onde nao havia; este sai reto (+-0,5 dB) e custa ~1 ms por segundo de voz. Ele segura alguns ms do fim
-    de cada pedaco para emendar no proximo: o fim() devolve o que ficou guardado."""
-
-    def __init__(self, fator, sr=24000):
-        self.f = float(fator)
-        self.rs = self.simples = None
-        if abs(self.f - 1) >= 0.005:
-            try:
-                import soxr
-                self.rs = soxr.ResampleStream(sr * self.f, sr, 1, dtype="float32", quality="HQ")
-            except Exception:
-                self.simples = Reamostrador(fator)
-
-    def __call__(self, x):
-        if self.rs is None:
-            return self.simples(x) if self.simples is not None else x
-        if len(x) == 0:
-            return x
-        return np.asarray(self.rs.resample_chunk(np.ascontiguousarray(x, np.float32)), np.float32).reshape(-1)
-
-    def fim(self):
-        if self.rs is None:
-            return np.zeros(0, np.float32)
-        y = np.asarray(self.rs.resample_chunk(np.zeros(0, np.float32), last=True), np.float32).reshape(-1)
-        self.rs = None
-        self.simples = Reamostrador(self.f)       # (ninguem deveria chamar depois do fim; se chamar, nao quebra)
-        return y
-
-
 def acelerar(x, fator, sr):
     """Muda a VELOCIDADE sem mudar o TOM (WSOLA): pega janelas de 30 ms em passos maiores e
     encaixa cada uma onde ela mais combina com a anterior, para nao "picotar" a voz.
@@ -680,188 +647,6 @@ class Nivelador:
         return y.astype(np.float32)
 
 
-# ----------------------------------------------------------------- timbre da voz clonada
-# O XTTS nao devolve o timbre da amostra igualzinho: comparando 68 vozes do banco com a propria amostra
-# (29/12), a clonada sai com ~2 dB a menos de corpo (600-2400 Hz) e 5 a 8 dB de chiado sobrando acima de
-# 6 kHz (o "metalico" de voz de computador); em algumas (Jason) e o contrario, faltam agudos. A correcao e
-# por voz: mede-se o espectro medio de umas frases geradas contra o da amostra e um filtro leva um ao outro.
-TIMBRE_BANDAS = [80, 110, 150, 200, 260, 340, 440, 570, 740, 960, 1250, 1600, 2100, 2700, 3500, 4500,
-                 5800, 7400, 9200, 10800]
-# frases de medida: ~25 s de fala com todos os sons do portugues (s, ch, j, r, nasais, vogais abertas e
-# fechadas). Com so 3 frases a medida mudava conforme o texto e o policial perdia agudo demais (29/12)
-TIMBRE_FRASES = ["A gente tava brigando pra ver quem ia dirigir, mas agora tá tudo certo.",
-                 "Escuta, eu não sei o que você quer, só me deixa em paz, tá bom?",
-                 "Vamos conferir a placa e depois a gente conversa com calma.",
-                 "Chegou a hora de sair daqui, já que ninguém mais vai aparecer hoje.",
-                 "Se você fizer isso de novo, juro que nunca mais falo com você.",
-                 "O chefe mandou buscar o dinheiro e levar para o outro lado da cidade.",
-                 "Que horas são? Faz um tempão que eu estou esperando nessa chuva."]
-
-
-def perfil_timbre(w, sr):
-    """Espectro medio dos trechos COM FALA (dB por banda de TIMBRE_BANDAS), com o volume igualado."""
-    from scipy.signal import welch
-    w = np.asarray(w, np.float32).reshape(-1)
-    jan = int(sr * 0.02)
-    n = len(w) // jan
-    if n < 25:
-        return None
-    b = w[:n * jan].reshape(n, jan)
-    r = np.sqrt((b ** 2).mean(1))
-    fala = b[r > max(0.01, r.max() * 0.08)].reshape(-1)
-    if len(fala) < sr * 0.5:
-        return None
-    fala = fala / (np.sqrt((fala ** 2).mean()) + 1e-9)
-    f, p = welch(fala, sr, nperseg=2048)
-    out = []
-    for a, z in zip(TIMBRE_BANDAS[:-1], TIMBRE_BANDAS[1:]):
-        m = (f >= a) & (f < z)
-        out.append(10 * np.log10(float(p[m].mean()) + 1e-12) if m.any() else np.nan)
-    return np.array(out)
-
-
-def correcao_timbre(gerada, amostra, forca=0.7):
-    """dB a somar em cada banda para a voz gerada ficar com o espectro da amostra. Com freio: so 70% da
-    diferenca, no maximo +3 dB (+2 acima de 7 kHz, onde subir e subir chiado) e -4 dB (-6 acima de 7 kHz),
-    suavizado entre bandas vizinhas, nada abaixo de 110 Hz, e onde a amostra nao tem som (22 kHz: acaba
-    em 11 kHz) repete a banda anterior."""
-    d = (np.asarray(amostra, float) - np.asarray(gerada, float)) * forca
-    for i in range(len(d)):
-        if not np.isfinite(d[i]):
-            d[i] = d[i - 1] if i else 0.0
-    d = np.convolve(np.concatenate([[d[0]], d, [d[-1]]]), [0.25, 0.5, 0.25], "valid")
-    centro = np.sqrt(np.array(TIMBRE_BANDAS[:-1], float) * np.array(TIMBRE_BANDAS[1:], float))
-    d = np.clip(d, np.where(centro > 7000, -6.0, -4.0), np.where(centro > 7000, 2.0, 3.0))
-    d[centro < 110] = 0.0
-    return d
-
-
-# ----------------------------------------------------------------- estilo vivo da voz clonada
-# O XTTS copia o JEITO de falar da amostra, e o programa lhe dava a media de 5 pedacos de 6 s: media de
-# jeitos e jeito nenhum, a fala sai reta (Lucia: 2,8 semitons de variacao de tom, 29/12). Com metade desse
-# estilo medio e metade do pedaco de entonacao mais variada da propria amostra, "Vai se foder." e "O que
-# você tá fazendo com o carro da minha mãe, hein?" saem com 4,7 (Jason: 4,8 -> 5,5), e a voz continua a
-# mesma (parecida com a amostra: 0,58 -> 0,53; com outra voz da 0,24). So nas falas exaltadas ou
-# perguntas; afirmacao calma fica no estilo medio, que e o mais estavel.
-_RE_VIVA = re.compile(r"[!?]|\b(porra|merda|caralho|cacete|fod[ae]\w*|put[ao]\w*|idiotas?|imbecil|imbecis|babacas?"
-                      r"|cuz[aã]o|cuz[oõ]es|desgraçad\w+|droga|maldit\w+|cala a boca|cale a boca|ot[aá]ri\w+"
-                      r"|vagabund\w+|filh[oa]s? da)\b", re.I)
-
-
-def fala_viva(frase):
-    """Fala exaltada, xingamento ou pergunta: pede o estilo vivo da voz."""
-    return bool(_RE_VIVA.search(frase or ""))
-
-
-def pedaco_vivo(w, sr, tam=6.0, passo=3.0):
-    """Onde comeca (s) o pedaco de `tam` s da amostra com a entonacao mais variada, ou None se a amostra
-    e curta demais para escolher. Nota = variacao do tom + metade do volume + metade da altura do tom;
-    fica de fora o pedaco com o tom 25% acima do normal da voz (o da Lucia a 249 Hz, contra 166 do resto,
-    mudava a voz dela)."""
-    try:
-        import librosa
-    except Exception:
-        return None
-    w = np.asarray(w, np.float32).reshape(-1)
-    if sr != 16000:
-        try:
-            import soxr
-            w = soxr.resample(w, sr, 16000)
-        except Exception:
-            w = np.interp(np.arange(0, len(w), sr / 16000), np.arange(len(w)), w).astype(np.float32)
-    T, P = int(16000 * tam), int(16000 * passo)
-    ped = []
-    for a in range(0, len(w) - T + 1, P):
-        c = w[a:a + T]
-        try:
-            # pyin (e nao o yin do tom_hz): o yin erra oitavas, a "variacao" dele e mais erro que entonacao
-            # e escolhia outro pedaco (Lucia: o dos 30 s em vez do dos 15 s, sem ganho nenhum na fala).
-            # 2 a 5 s de conta por amostra de 1 min, uma vez so por voz.
-            f0, vz, _ = librosa.pyin(c, fmin=60, fmax=450, sr=16000, frame_length=1024, hop_length=512)
-            rms = librosa.feature.rms(y=c, frame_length=1024, hop_length=512)[0]
-        except Exception:
-            continue
-        n = min(len(f0), len(rms))
-        ok = vz[:n] & np.isfinite(f0[:n])
-        if ok.sum() < 20:
-            continue
-        f = f0[:n][ok]
-        med = float(np.median(f))
-        ped.append((a / 16000.0, med, float(np.std(12 * np.log2(f / med))), float(20 * np.log10(np.sqrt((rms[:n][ok] ** 2).mean()) + 1e-9))))
-    if len(ped) < 4:
-        return None
-    m = np.array([p[1:] for p in ped])
-    z = (m - m.mean(0)) / (m.std(0) + 1e-9)
-    nota = z[:, 1] + 0.5 * z[:, 2] + 0.5 * z[:, 0]
-    nota[m[:, 0] > np.median(m[:, 0]) * 1.25] = -99.0
-    return ped[int(np.argmax(nota))][0]
-
-
-class Timbre:
-    """Aplica a correcao de timbre pedaco a pedaco, sem estalo nas emendas (filtro FIR de fase linear,
-    o estado passa de um pedaco para o outro). Atrasa 5 ms; custa ~2 ms por segundo de voz."""
-
-    TAPS = 241
-
-    def __init__(self, coef):
-        self.coef = coef
-        self.zi = np.zeros(len(coef) - 1, np.float64)
-
-    @classmethod
-    def filtro(cls, ganho_db, sr=24000):
-        from scipy.signal import firwin2
-        centro = np.sqrt(np.array(TIMBRE_BANDAS[:-1], float) * np.array(TIMBRE_BANDAS[1:], float))
-        g = 10 ** (np.asarray(ganho_db, float) / 20)
-        freq = np.concatenate([[0.0], centro, [sr / 2]])
-        ganho = np.concatenate([[g[0]], g, [g[-1]]])
-        return firwin2(cls.TAPS, freq, ganho, fs=sr).astype(np.float64)
-
-    def __call__(self, w):
-        from scipy.signal import lfilter
-        if len(w) == 0:
-            return w
-        y, self.zi = lfilter(self.coef, [1.0], np.asarray(w, np.float64), zi=self.zi)
-        return y.astype(np.float32)
-
-
-class NivelVoz:
-    """Volume da voz CLONADA: um ganho FIXO por voz, o mesmo do começo ao fim da fala.
-
-    O Nivelador mede cada pedaco e vai corrigindo; na clonada isso estragava em vez de arrumar
-    (medido em 29/12 com 44 falas do GTA 6): o XTTS ja sai parelho (a mesma voz varia 0,2 a 2,8 dB
-    de uma fala para outra), mas o 1o pedaco de 0,4 s, quase so comeco de palavra, dava um ganho
-    errado e o volume andava ate 9 dB DENTRO da frase e 11,5 dB entre as falas do Jason. Aqui o ganho
-    vem do volume medio das falas anteriores daquela voz e nao muda no meio: quem grita continua
-    mais alto que quem fala baixo, como na voz de verdade."""
-
-    ALVO = 0.094       # volume medio dos trechos com fala (~ -20,5 dB): o mesmo de antes, em media
-    TIPICO = 0.14      # o XTTS cru sai por volta de -17 dB (voz que ainda nao falou nesta sessao)
-
-    def __init__(self):
-        self.nivel = {}             # voz -> volume medio medido (RMS dos trechos com fala)
-
-    def ganho(self, vid):
-        return min(4.0, max(0.3, self.ALVO / self.nivel.get(vid, self.TIPICO)))
-
-    @staticmethod
-    def medir(w, sr, soma):
-        """Soma a energia dos trechos com fala deste pedaco em soma = [energia, amostras]."""
-        jan = max(1, int(sr * 0.02))
-        n = len(w) // jan
-        if n:
-            e = (np.asarray(w[:n * jan], np.float32).reshape(n, jan) ** 2).mean(1)
-            voz = e[e > 0.0001]                 # RMS > 0,01: silencio nao conta
-            soma[0] += float(voz.sum())
-            soma[1] += len(voz) * jan
-
-    def aprender(self, vid, soma, sr):
-        if soma[1] < sr * 0.5:                  # menos de meio segundo de fala: nao da para medir
-            return
-        r = float(np.sqrt(soma[0] * max(1, int(sr * 0.02)) / soma[1]))
-        ant = self.nivel.get(vid)
-        self.nivel[vid] = r if ant is None else ant * 0.7 + r * 0.3
-
-
 # ----------------------------------------------------------------- banco de vozes
 def prioridade_placa(cfg):
     """Pede ao Windows prioridade na fila da placa de video (como o OBS faz para nao engasgar a
@@ -1007,8 +792,6 @@ class MotorClonada:
         self.cfg = cfg
         self.banco = banco
         self.lat = {}
-        self.timbres = {}          # voz -> (assinatura das amostras, filtro de timbre ou None)
-        self.vivos = {}            # voz -> (assinatura das amostras, estilo vivo ou None)
         self.trava = threading.Lock()
         t0 = time.time()
         import torch
@@ -1096,7 +879,6 @@ class MotorClonada:
             log(f"Memória do programa depois de carregar a voz: {psutil.Process().memory_info().rss / 2 ** 30:.1f} GB")
         except Exception:
             pass
-        self.carregada = True          # daqui em diante pode medir o timbre de voz nova em segundo plano
         log(f"Voz clonada pronta em {time.time() - t0:.0f}s.", tipo="ok")
 
     PASTA_XTTS = os.path.expandvars(r"%LOCALAPPDATA%\tts\tts_models--multilingual--multi-dataset--xtts_v2")
@@ -1386,155 +1168,12 @@ class MotorClonada:
         f = re.sub(r"\s*,\s*$", "", f)
         return f.strip() or "..."
 
-    def gerar(self, texto, vid, tom, vel, timbre=True):
+    def gerar(self, texto, vid, tom, vel):
         """-> pedacos (wav float32, sr, pausa_depois). Comeca a devolver antes de terminar."""
         try:
-            yield from self._gerar(texto, vid, tom, vel, timbre)
+            yield from self._gerar(texto, vid, tom, vel)
         finally:
             self._limpar_placa()
-
-    # ------------------------------------------------------------------ timbre igual ao da amostra
-    def _assinatura(self, vid):
-        wavs = self.banco.amostras(vid)
-        return wavs, tuple((os.path.basename(w), round(os.path.getmtime(w))) for w in wavs)
-
-    def _filtro_timbre(self, vid):
-        """Filtro que leva a voz gerada ao timbre da amostra (ver Timbre), ou None. A medida fica guardada em
-        banco_vozes/<voz>/timbre.json; voz nova (ou amostra trocada) e medida sozinha, em segundo plano, na
-        1a vez que fala: essa 1a fala ainda sai sem a correcao."""
-        if not self.cfg.get("timbre_voz", True):
-            return None
-        try:
-            wavs, assin = self._assinatura(vid)
-            if not wavs:
-                return None
-            c = self.timbres.get(vid)
-            if c and c[0] == assin:
-                return c[1]
-            coef = None
-            d = ler_json(os.path.join(os.path.dirname(wavs[0]), "timbre.json"), None)
-            if d and tuple(tuple(x) for x in d.get("assin", [])) == assin and d.get("bandas") == TIMBRE_BANDAS:
-                coef = Timbre.filtro(d["ganho_db"])
-            elif self.cfg.get("timbre_auto", True):
-                if not getattr(self, "carregada", False):
-                    return None                 # ainda carregando o modelo: mede na proxima fala
-                threading.Thread(target=self.calibrar_timbre, args=(vid,), daemon=True, name="timbre").start()
-            self.timbres[vid] = (assin, coef)
-            return coef
-        except Exception as e:
-            diag.ev("timbre_erro", voz=vid, erro=repr(e)[:160])
-            return None
-
-    # ------------------------------------------------------------------ estilo vivo (falas exaltadas)
-    def _estilo_vivo(self, vid):
-        """O "jeito de falar" vivo desta voz (ver fala_viva), ou None. Fica guardado em
-        banco_vozes/<voz>/estilo_vivo.pt; voz nova e medida sozinha, em segundo plano, na 1a vez que fala."""
-        if not self.cfg.get("estilo_vivo", True) or vid == "narrador":
-            return None
-        try:
-            wavs, assin = self._assinatura(vid)
-            if not wavs:
-                return None
-            c = self.vivos.get(vid)
-            if c and c[0] == assin:
-                return c[1]
-            gpt, achou = None, False
-            try:
-                d = self.torch.load(os.path.join(os.path.dirname(wavs[0]), "estilo_vivo.pt"), map_location=self.dev)
-                if tuple(tuple(x) for x in d["assin"]) == assin:
-                    gpt, achou = d.get("gpt"), True
-            except Exception:
-                pass
-            if not achou and self.cfg.get("estilo_vivo_auto", True):
-                if not getattr(self, "carregada", False):
-                    return None
-                threading.Thread(target=self.calcular_estilo_vivo, args=(vid,), daemon=True, name="estilo").start()
-            self.vivos[vid] = (assin, gpt)
-            return gpt
-        except Exception as e:
-            diag.ev("estilo_vivo_erro", voz=vid, erro=repr(e)[:160])
-            return None
-
-    def calcular_estilo_vivo(self, vid):
-        """Acha o pedaco mais vivo da amostra e guarda o estilo (metade dele, metade do estilo medio).
-        -> segundo da amostra em que o pedaco comeca, ou None (amostra curta: fica sem estilo vivo)."""
-        try:
-            wavs, assin = self._assinatura(vid)
-            base = self.latentes(vid)
-            if not wavs or base is None:
-                return None
-            import soundfile as sf
-            import soxr
-            partes = []
-            for arq in wavs:
-                w, sr = sf.read(arq, dtype="float32")
-                w = w.mean(1) if w.ndim > 1 else w
-                partes.append(soxr.resample(w, sr, 22050) if sr != 22050 else w)
-            w = np.concatenate(partes)
-            onde = pedaco_vivo(w, 22050)
-            gpt = None
-            if onde is not None:
-                torch = self.torch
-                trecho = torch.from_numpy(np.ascontiguousarray(w[int(onde * 22050):int((onde + 6.0) * 22050)]))[None]
-                with self.trava:
-                    if getattr(self, "leve", False):
-                        for mod in self._modulos_preparo():
-                            mod.to("cuda")
-                    try:
-                        with torch.inference_mode():
-                            vivo = self.modelo.get_gpt_cond_latents(trecho, 22050, length=6, chunk_length=6)
-                    finally:
-                        if getattr(self, "leve", False):
-                            for mod in self._modulos_preparo():
-                                mod.to("cpu")
-                            self._limpar_placa()
-                gpt = ((base[0].float() + vivo.to(base[0].device).float()) / 2).to(base[0].dtype).clone()
-            try:
-                self.torch.save({"assin": assin, "gpt": gpt, "pedaco_s": onde},
-                                os.path.join(os.path.dirname(wavs[0]), "estilo_vivo.pt"))
-            except Exception:
-                pass
-            self.vivos[vid] = (assin, gpt)
-            diag.ev("estilo_vivo_medido", voz=vid, pedaco_s=onde)
-            return onde
-        except Exception as e:
-            diag.ev("estilo_vivo_erro", voz=vid, erro=repr(e)[:160])
-            return None
-
-    def calibrar_timbre(self, vid):
-        """Mede o timbre da voz gerada contra o da amostra e guarda a correcao. -> ganhos em dB ou None."""
-        try:
-            wavs, assin = self._assinatura(vid)
-            if not wavs:
-                return None
-            import soundfile as sf
-            amostra = []
-            for arq in wavs:
-                w, sr = sf.read(arq, dtype="float32")
-                w = w.mean(1) if w.ndim > 1 else w
-                if sr != 24000:
-                    import soxr
-                    w = soxr.resample(w, sr, 24000) if sr > 22000 else None
-                if w is not None:
-                    amostra.append(w)
-            if not amostra:
-                return None
-            ref = perfil_timbre(np.concatenate(amostra), 24000)
-            ger = []
-            for fr in TIMBRE_FRASES:
-                ger += [np.asarray(w, np.float32) for w, _, _ in self.gerar(como_se_fala(preparar_fala(fr)), vid, 1.0, 1.0, timbre=False)]
-            g = perfil_timbre(np.concatenate(ger), 24000) if ger else None
-            if ref is None or g is None:
-                return None
-            ganho = [round(float(x), 2) for x in correcao_timbre(g, ref, float(self.cfg.get("timbre_forca", 0.7)))]
-            gravar_json(os.path.join(os.path.dirname(wavs[0]), "timbre.json"),
-                        {"assin": [list(a) for a in assin], "bandas": TIMBRE_BANDAS, "ganho_db": ganho})
-            self.timbres[vid] = (assin, Timbre.filtro(ganho))
-            diag.ev("timbre_medido", voz=vid, ganho_db=ganho)
-            return ganho
-        except Exception as e:
-            diag.ev("timbre_erro", voz=vid, erro=repr(e)[:160])
-            return None
 
     def _faltou(self, vid, frase, dur, velocidade):
         """O XTTS as vezes para na 1a frase: "Ai, como ta aquela sua mina, cara? Detenta 69, qual o nome dela?"
@@ -1561,28 +1200,17 @@ class MotorClonada:
                 melhor, k = abs(soma - dito), i
         return " ".join(fr[k:])
 
-    def _gerar(self, texto, vid, tom, vel, timbre=True):
-        lat = self.latentes(vid)
-        if lat is None:
-            vid, lat = "narrador", self.latentes("narrador")
+    def _gerar(self, texto, vid, tom, vel):
+        lat =self.latentes(vid) or self.latentes("narrador")
         if lat is None:
             raise RuntimeError(f"voz {vid} sem amostra")
         gpt, spk = lat
-        coef = self._filtro_timbre(vid) if timbre else None
-        vivo = self._estilo_vivo(vid) if timbre else None
-        gpt_normal = gpt
         torch = self.torch
         lang = "es" if self.cfg.get("sotaque_espanhol", True) and em_espanhol(texto) else idioma(texto)
         if lang == "es":
             diag.ev("sotaque_espanhol", texto=texto[:60])
         for frase in self._frases(texto):
-            def novo_ream():
-                """-> (ream, fecha): timbre da amostra e depois o tom, pedaco a pedaco; fecha = o ultimo pedaco."""
-                r, q = ReamostradorFino(tom), (Timbre(coef) if coef is not None else None)
-                um = (lambda x: r(q(x))) if q is not None else r
-                return um, (lambda x: np.concatenate([um(x), r.fim()]).astype(np.float32))
-            ream, fecha = novo_ream()
-            gpt = vivo if (vivo is not None and fala_viva(frase)) else gpt_normal
+            ream = Reamostrador(tom)
             velocidade = max(0.6, min(1.6, vel / tom))
             pausa = 0.14 if not frase.rstrip().endswith(("?", "!")) else 0.16
             # O XTTS as vezes "dispara" e gera 15 s de murmurio no lugar de 3 s de fala.
@@ -1627,16 +1255,15 @@ class MotorClonada:
                     if cortou:
                         log(f"✂ Voz {vid}: cortei um trecho estranho no fim de “{frase[:40]}”", tipo="aviso")
                         diag.ev("corte", voz=vid, frase=frase, limite_s=round(limite / 24000, 2))
-                    yield fecha(tira.fim()), 24000, pausa
+                    yield ream(tira.fim()), 24000, pausa
                     falta = "" if cortou else self._faltou(vid, frase, feito / 24000.0, velocidade)
                     if falta:
                         diag.ev("voz_parou_cedo", voz=vid, frase=frase, falta=falta, audio_s=round(feito / 24000, 2))
-                        yield from self._gerar(falta, vid, tom, vel, timbre)     # menos frases a cada vez: sempre termina
+                        yield from self._gerar(falta, vid, tom, vel)     # menos frases a cada vez: sempre termina
                     continue
                 except Exception as e:
                     log("Streaming do XTTS falhou, gerando a frase inteira:", repr(e), tipo="aviso")
                     self.stream_ok = False
-                    ream, fecha = novo_ream()        # o que ficou guardado do streaming nao entra na frase refeita
             w = None
             for tentativa in range(2):
                 with self.trava, torch.inference_mode():
@@ -1651,7 +1278,7 @@ class MotorClonada:
             if comeca_com_interjeicao(frase) or _RE_E_COMECO.match(frase):
                 w = arrumar_interjeicao(w, 24000, frase)
             w = tira(w)
-            yield fecha(np.concatenate([w, tira.fim()])), 24000, pausa
+            yield ream(np.concatenate([w, tira.fim()])), 24000, pausa
 
 
 # ----------------------------------------------------------------- motor rapido (Piper + Edge)
@@ -2252,7 +1879,6 @@ class Narrador:
         self.fundo_ids = set()       # ids de fala que vao para o fundo
         self.fundo_cortados = set()  # falas de fundo atrasadas demais (o resto delas nao toca)
         self.pags_figurante = set()  # legendas (pag) de figurante na fila principal: puladas primeiro
-        self.nivel_voz = NivelVoz()  # volume fixo por voz clonada (nao muda no meio da fala)
         threading.Thread(target=self._sintetizar, daemon=True).start()
         threading.Thread(target=self._tocar, daemon=True).start()
         threading.Thread(target=self._vigiar_saida, daemon=True, name="saida").start()
@@ -2459,18 +2085,6 @@ class Narrador:
             fila = []
         return resto_pedaco + sum(len(w) / s for p, w, s in fila if p == pag and w is not None)
 
-    def _falta(self, pag, fid, resto_pedaco, tocado):
-        """Segundos que faltam desta fala para decidir o ritmo. O _restante so ve o que JA foi gerado: no
-        1o pedaco (0,4 s) a fala parecia estar acabando, o ritmo comecava em 1,0 e ia subindo a cada pedaco
-        que chegava ("Ei, ei. Pode ir parando aí.": 1,05 > 1,11 > 1,17 > 1,23 > 1,29 dentro da frase, 29/12).
-        Enquanto ela nao acabou de ser gerada vale o tamanho PREVISTO pelas letras: o ritmo ja comeca certo
-        e fica igual ate o fim, como uma pessoa que fala mais depressa, e nao um disco acelerando."""
-        gerado = self._restante(pag, resto_pedaco)
-        prev = getattr(self, "_fala_prev", None)
-        if not prev or prev[0] != fid or self._toda_gerada(fid):
-            return gerado
-        return max(gerado, prev[1] - tocado)
-
     def _na_fila(self, pag):
         return pag >= self.pular_ate and pag not in self.puladas and pag not in self.mudas
 
@@ -2497,36 +2111,18 @@ class Narrador:
         if len(esperando) == 1 and (restante < 0.3 or espera < 0.08):
             return max(ritmo, base)           # ja esta acabando, ou a outra acabou de chegar: fica como esta
         na_frente = restante + sum(self._segundos_previstos(p) for p in esperando[:-1])
-        # A pressa vem de quanto a fala que espera vai sair ATRASADA (o que ela ja esperou + o que ainda ha
-        # na frente dela): ate 1 s de atraso ninguem corre; dali, +15% por segundo. Uma resposta curta
-        # esperando da ~1,15-1,2 (fala rapida, nao gravacao adiantada); perto de 3 s, quando ela seria
-        # pulada, ~1,3; so com a fila cheia chega ao teto. (Ate 28/12: 0,3 por segundo na frente + 0,4 por
-        # segundo de espera, e "Ei, ei. Pode ir parando aí." ia a 1,6 por causa de um "Ah, merda.")
-        r = base + 0.15 * max(0.0, espera + na_frente - 1.0)
-        return min(self._ritmo_max(), r)
-
-    def _ritmo_max(self):
-        """Ate quanto a voz acelera para alcancar a legenda (era 1,6). So chega aqui com a fila cheia, quando
-        a outra saida seria PULAR uma fala: com teto 1,3 a conversa rapida do GTA 6 perdia 14 falas em 138
-        (bateria gta6_donnie, 29/12)."""
-        return max(1.0, float(self.cfg.get("acelerar_max", 1.5)))
+        r = base + 0.3 * max(0.0, na_frente - 0.3) + 0.4 * espera
+        return min(float(self.cfg.get("acelerar_max", 1.6)), r)
 
     @staticmethod
     def _proximo_ritmo(ritmo, alvo):
-        """Um passo (a cada ~120 ms) da velocidade de agora ate a que a fila pede, sem tranco: sobe
-        0,06 por passo (era 0,2: a mudanca de ritmo no meio da frase se ouvia) e desce 0,04."""
+        """Um passo (a cada ~120 ms) da velocidade de agora ate a que a fila pede: sobe depressa,
+        desce devagar, sem tranco."""
         if alvo - ritmo >= 0.04:
-            return ritmo + min(0.06, alvo - ritmo)
+            return ritmo + min(0.2, alvo - ritmo)
         if ritmo - alvo >= 0.04:
-            return ritmo - min(0.04, ritmo - alvo)
+            return ritmo - min(0.06, ritmo - alvo)
         return ritmo
-
-    def _toda_gerada(self, fid):
-        """O fim desta fala ja esta na fila de som (nao vem mais pedaco dela)?"""
-        try:
-            return any(w is None and (info or {}).get("id") == fid for (_, _, w, _, info) in list(self.audio.queue))
-        except Exception:
-            return False
 
     @staticmethod
     def _trocar_ritmo(wav, i, natural, pos, novo, sr):
@@ -2573,13 +2169,10 @@ class Narrador:
         if not info or not info.get("visto") or dur < 0.6 or not self.cfg.get("acelerar_se_atrasado", True):
             return 1.0
         atraso = time.time() - (info.get("ideal") or info["visto"])
-        # so por ja sair atrasada (sem ninguem esperando atras dela) a pressa e pouca: correr nao
-        # devolve o atraso, so tira o jeito de fala (era 0,25 por segundo de atraso a partir de 0,7 s;
-        # agora 0,1 por segundo a partir de 1 s, ate +25%)
-        r = max(1.0 + min(0.25, max(0.0, atraso - 1.0) * 0.1), self._ritmo(pag, dur))
+        r = max(1.0 + max(0.0, atraso - 0.7) * 0.25, self._ritmo(pag, dur))
         if time.time() - (getattr(self, "ult_fim_toque", None) or 0) < 0.8:
             r = max(r, 1.0 + (getattr(self, "ritmo_fala", 1.0) - 1.0) * 0.5)
-        return min(self._ritmo_max(), r)
+        return min(float(self.cfg.get("acelerar_max", 1.6)), r)
 
     def _repetido(self, texto, quem=""):
         agora = time.time()
@@ -2776,9 +2369,6 @@ class Narrador:
             vol = float(self.cfg.get("volume", 0.9))
             for m in motores:
                 nivel = Nivelador()
-                # voz clonada: ganho fixo da voz, igual do comeco ao fim da fala (ver NivelVoz)
-                fixo = m is self.clonada and bool(self.cfg.get("volume_fixo_voz", True))
-                ganho, medida = (self.nivel_voz.ganho(voz) if fixo else 1.0), [0.0, 0]
                 t0 = time.time()
                 primeiro = True
                 self.placa_usada = t0
@@ -2798,15 +2388,7 @@ class Narrador:
                                 audio_s=round(len(w) / sr, 3))
                         if self._velha(ger, pag):
                             break
-                        if fixo:
-                            NivelVoz.medir(w, sr, medida)
-                            som = np.asarray(w, np.float32) * (ganho * vol)
-                        else:
-                            som = nivel(w, sr) * vol
-                        # o limite vem DEPOIS do volume: com o volume acima de 1 (1,3 nos Ajustes) os picos
-                        # passavam de 1,0 e saiam cortados secos no alto-falante (920 amostras numa fala, 29/12)
-                        w = np.concatenate([Nivelador._limitar(som) if len(som) else som,
-                                            np.zeros(int(sr * pausa), np.float32)]).astype(np.float32)
+                        w = np.concatenate([nivel(w, sr) * vol, np.zeros(int(sr * pausa), np.float32)]).astype(np.float32)
                         if not len(w):
                             continue
                         if self.suspeitas:
@@ -2824,8 +2406,6 @@ class Narrador:
                                     "taxa": self.taxa_geracao.get(m.nome)}
                             primeiro = False
                         saida((ger, pag, w, sr, dict(info or {}, id=fid, primeiro=info is not None)))
-                    if fixo:
-                        self.nivel_voz.aprender(voz, medida, 24000)
                     self.placa_usada = time.time()
                     self._manter_morna(m)
                     gasto = time.time() - t0
@@ -3169,10 +2749,6 @@ class Narrador:
                         f"(voz em {info['atraso_ms']} ms, {info['motor']})", tipo="fala")
                     self.aviso("falando", info)
                 self.ideal_fim[pag] = self.ideal_fim.get(pag, time.time()) + dur_natural
-                if info:
-                    self._fala_prev = (fid, float(info.get("previsto_s") or 0.0))
-                    self._fala_tocado = 0.0
-                antes = self._fala_tocado if (getattr(self, "_fala_prev", None) or (None,))[0] == fid else 0.0
                 bloco = int(sr * 0.04)
                 i, n, terminar, ritmo = 0, len(wav), False, 1.0
                 natural, pos = wav, 0.0           # o som sem acelerar, e onde estamos nele
@@ -3183,7 +2759,7 @@ class Narrador:
                     wav = acelerar(wav, self.ritmo_fala, sr)
                     n, ritmo = len(wav), self.ritmo_fala
                 elif info:
-                    r0 = self._ritmo_inicial(pag, info, self._falta(pag, fid, n / sr, 0.0))
+                    r0 = self._ritmo_inicial(pag, info, self._restante(pag, n / sr))
                     if r0 > 1.03:
                         wav = acelerar(wav, r0, sr)
                         n, ritmo = len(wav), r0
@@ -3206,12 +2782,8 @@ class Narrador:
                         diag.ev("pulou", id=fid, resto_s=round((n - i) / sr, 2))
                         break
                     if (i // bloco) % 3 == 0:          # a cada 120 ms ajusta a velocidade a fila
-                        falta = self._falta(pag, fid, (len(natural) - pos) / sr, antes + pos / sr)
-                        novo = self._proximo_ritmo(ritmo, self._ritmo(pag, falta, ritmo))
-                        if novo != ritmo and falta < 0.8 and self._toda_gerada(fid):
-                            # fim da fala: termina no ritmo em que esta. Trocar de velocidade em menos de
-                            # 1 s de fala se ouve ("Ah, merda." desceu de 1,38 a 1,02 em 0,7 s, 28/12)
-                            novo = ritmo
+                        novo = self._proximo_ritmo(ritmo, self._ritmo(
+                            pag, self._restante(pag, (len(natural) - pos) / sr), ritmo))
                         if novo != ritmo:
                             resto, pos_n = self._trocar_ritmo(wav, i, natural, pos, novo, sr)
                             if resto is not None:
@@ -3226,7 +2798,6 @@ class Narrador:
                     i += bloco
                     pos += bloco * ritmo
                 self.ult_id, self.ult_fim_toque, self.ritmo_fala = fid, time.time(), ritmo
-                self._fala_tocado = antes + dur_natural
                 self.no_toque = False
             except Exception as e:
                 self.no_toque = False
